@@ -265,6 +265,35 @@ class ProductWriteSerializer(serializers.ModelSerializer):
         return value
 
 
+class ProductStockSerializer(serializers.Serializer):
+    """Stock and SKU of the default variant created together with a product."""
+    stock = serializers.IntegerField(min_value=0, max_value=1_000_000)
+    sku = serializers.CharField(max_length=100, allow_blank=True)
+
+    def validate_sku(self, value):
+        if value and ProductVariant.objects.filter(sku=value).exists():
+            raise serializers.ValidationError('SKU already exists.')
+        return value
+
+
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+
+
+def validate_images(files):
+    """Only accept real images, so nobody can upload HTML/SVG and serve it from our domain."""
+    field = serializers.ImageField()
+    for file in files:
+        if file.size > MAX_IMAGE_BYTES:
+            raise serializers.ValidationError({'images': [f'{file.name} is larger than 5 MB.']})
+        try:
+            field.run_validation(file)
+        except serializers.ValidationError as exc:
+            raise serializers.ValidationError({'images': exc.detail})
+        if file.image.format not in ('JPEG', 'PNG', 'WEBP'):
+            raise serializers.ValidationError({'images': ['Use a JPG, PNG or WEBP image.']})
+    return files
+
+
 # ─── Coupon ───────────────────────────────────────────────────────────────────
 
 class CouponValidateSerializer(serializers.Serializer):

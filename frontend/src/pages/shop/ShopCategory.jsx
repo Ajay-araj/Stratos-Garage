@@ -2,6 +2,7 @@ import React from 'react';
 import { useParams, Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import api from '../../services/api';
+import Pagination from '../../components/ui/Pagination';
 import GlassCard from '../../components/ui/GlassCard';
 import { motion } from 'framer-motion';
 import { ShoppingCart, CreditCard, Heart, Search } from 'lucide-react';
@@ -59,12 +60,21 @@ export default function ShopCategory() {
   const [searchParams, setSearchParams] = useSearchParams();
   const searchParam = searchParams.get('q') || '';
   
-  const { data, isLoading } = useQuery({
-    queryKey: ['products', searchParam, info.apiCategory],
+  const page = Math.max(1, Number(searchParams.get('page')) || 1);
+  const changePage = (next) => {
+    setSearchParams((prev) => {
+      prev.set('page', next);
+      return prev;
+    });
+    window.scrollTo(0, 0);
+  };
+  const { data, isLoading, isError } = useQuery({
+    queryKey: ['products', searchParam, info.apiCategory, page],
     queryFn: () => api.get('products/', {
       params: {
         q: searchParam || undefined,
         category: info.apiCategory || undefined,
+        page,
       }
     }).then(res => res.data)
   });
@@ -183,6 +193,8 @@ export default function ShopCategory() {
               <div key={i} className="animate-pulse bg-white/5 rounded-xl h-80 border border-white/10"></div>
             ))}
           </div>
+        ) : isError ? (
+          <p className="text-center py-20 text-gray-400">Products could not be loaded. Please refresh in a minute.</p>
         ) : data?.results?.length === 0 ? (
           <motion.div 
             initial={{ opacity: 0, y: 20 }}
@@ -201,7 +213,7 @@ export default function ShopCategory() {
                 <Link to={`/products/${product.slug}`}>
                   <GlassCard className="h-full flex flex-col hover:border-white/30 transition-colors group cursor-pointer overflow-hidden p-4">
                     <div className="aspect-square bg-gray-900 mb-4 rounded-lg overflow-hidden relative">
-                        <img src={product.thumbnail_url || 'https://via.placeholder.com/400?text=No+Image'} alt={product.name} loading="lazy" className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500" />
+                        <img src={product.thumbnail_url || '/placeholder.svg'} alt={product.name} loading="lazy" className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500" />
                         <button 
                           onClick={(e) => handleToggleWishlist(e, product)}
                           className={`absolute top-2 right-2 p-2 rounded-full transition-colors z-10 ${wishlistProductIds.has(product.id) ? 'bg-red-500/90 text-white' : 'bg-black/50 text-white hover:bg-black/70'}`}
@@ -226,6 +238,7 @@ export default function ShopCategory() {
             ))}
           </div>
         )}
+        <Pagination page={page} totalPages={data?.total_pages} onChange={changePage} />
       </div>
     </div>
   );

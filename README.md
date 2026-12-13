@@ -92,106 +92,17 @@ Stratos Garage/
 
 ---
 
-## 🚀 Quick Start
+## 🚀 Setup and Deployment
 
-### Prerequisites
-- Python 3.11+
-- Node.js 18+
-- PostgreSQL
-- Redis
+See **[DEPLOYMENT.md](./DEPLOYMENT.md)**. It covers running the project locally, where to get every key,
+and deploying to Render, Neon, Cloudinary, Brevo and Vercel step by step.
 
-### Backend Setup
-
-```bash
-# 1. Clone and enter project
-git clone https://github.com/Ajay-araj/Stratos-Garage.git
-cd "Stratos Garage"
-
-# 2. Create and activate virtual environment
-python -m venv venv
-venv\Scripts\activate        # Windows
-# source venv/bin/activate   # macOS/Linux
-
-# 3. Install dependencies
-cd backend
-pip install -r requirements.txt
-
-# 4. Configure environment
-cp .env.example .env
-# Edit .env with your DB, Redis, Razorpay, and email credentials
-
-# 5. Run migrations
-python manage.py migrate
-
-# 6. Create superuser (optional)
-python manage.py createsuperuser
-
-# 7. Start development server
-python manage.py runserver
-```
-
-### Frontend Setup
-
-```bash
-cd frontend
-npm install
-npm run dev
-```
-
-App runs at: `http://localhost:5173`  
-API runs at: `http://localhost:8000`
-
----
-
-## 🔐 Environment Variables
-
-Create `backend/.env` based on `backend/.env.example`:
-
-```env
-# Django
-SECRET_KEY=your-secret-key
-DEBUG=True
-DJANGO_SETTINGS_MODULE=Stratosgarage.settings.development
-
-# Database (PostgreSQL)
-DB_NAME=stratos_garage
-DB_USER=postgres
-DB_PASSWORD=yourpassword
-DB_HOST=localhost
-DB_PORT=5432
-
-# Redis & Celery
-REDIS_URL=redis://localhost:6379/0
-
-# Razorpay
-RAZORPAY_KEY_ID=rzp_test_...
-RAZORPAY_KEY_SECRET=...
-RAZORPAY_WEBHOOK_SECRET=...
-
-# Email (SMTP)
-EMAIL_HOST=smtp.gmail.com
-EMAIL_PORT=587
-EMAIL_HOST_USER=your@email.com
-EMAIL_HOST_PASSWORD=your-app-password
-```
-
----
-
-## 🐳 Docker Deployment
-
-Deploy the full production stack (Django + Postgres + Redis + Celery + Nginx):
+To run the full stack (Postgres, Redis, Celery, Nginx) with Docker instead, create `backend/.env` and run:
 
 ```bash
 cd backend
-docker-compose up --build
+docker compose up --build
 ```
-
-Services started:
-- `web` — Django API via Gunicorn
-- `db` — PostgreSQL
-- `redis` — Message broker
-- `celery` — Background task worker
-- `nginx` — Reverse proxy
 
 ---
 
@@ -203,8 +114,8 @@ User fills Shipping Form
        └─ India Post API auto-fills City / District / State / Country
 
 User selects Payment Method
-  ├─ Cash on Delivery  →  Place Order  →  Order Confirmed  →  /orders
-  └─ Razorpay (UPI)    →  QR Modal  →  Scan & Pay  →  Mark Paid  →  /orders/success
+  ├─ Cash on Delivery  →  Place Order  →  /orders/success  →  Paid on delivery
+  └─ Razorpay          →  Place Order  →  Razorpay popup  →  Verified by backend  →  /orders/success
 ```
 
 ---

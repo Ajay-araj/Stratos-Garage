@@ -1,12 +1,15 @@
 import React, { useState, useEffect } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { ShoppingCart, User, LogOut, ChevronDown, Search } from 'lucide-react';
+import { useQueryClient } from '@tanstack/react-query';
+import { ShoppingCart, User, LogOut, ChevronDown, Search, Menu, X } from 'lucide-react';
 import useAuthStore from '../../store/useAuthStore';
 import useCartStore from '../../store/useCartStore';
 import api from '../../services/api';
 
 export default function Navbar() {
-  const { user, logout } = useAuthStore();
+  const { user, refreshToken, logout } = useAuthStore();
+  const queryClient = useQueryClient();
+  const [menuOpen, setMenuOpen] = useState(false);
   const itemCount = useCartStore(state => state.itemCount);
   const { setItemCount } = useCartStore();
   const navigate = useNavigate();
@@ -38,8 +41,12 @@ export default function Navbar() {
   }, [user, setItemCount]);
 
   const handleLogout = () => {
-    logout();
+    if (refreshToken) api.post('users/auth/logout/', { refresh: refreshToken }).catch(() => {});
+    queryClient.clear(); // the next person must not see this user's orders
+    setMenuOpen(false);
     navigate('/');
+    // After the request above has picked up the access token.
+    setTimeout(logout, 0);
   };
 
   const handleSearch = (e) => {
@@ -47,13 +54,14 @@ export default function Navbar() {
     if (searchQuery.trim()) {
       navigate(`/products?q=${encodeURIComponent(searchQuery.trim())}`);
       setSearchQuery('');
+      setMenuOpen(false);
     }
   };
 
   return (
     <nav className="fixed top-0 w-full z-50 bg-black/80 backdrop-blur-md border-b border-white/10">
       <div className="max-w-7xl mx-auto px-4 h-16 flex items-center justify-between gap-4">
-        <Link to="/" className="text-2xl font-display font-bold text-white tracking-widest flex-shrink-0">STRATOS GARAGE</Link>
+        <Link to="/" className="text-lg sm:text-2xl font-display font-bold text-white tracking-widest flex-shrink-0">STRATOS GARAGE</Link>
         
         <div className="hidden md:flex gap-6 items-center text-xs font-bold tracking-widest text-gray-300 relative">
           <Link to="/products" className="hover:text-white transition-colors uppercase">VIEW PRODUCTS</Link>
@@ -96,7 +104,7 @@ export default function Navbar() {
         </form>
 
         <div className="flex gap-4 items-center text-gray-300">
-          <Link to="/cart" className="hover:text-white transition-colors relative">
+          <Link to="/cart" aria-label="Cart" className="hover:text-white transition-colors relative">
             <ShoppingCart size={20} />
             {itemCount > 0 && (
               <span className="absolute -top-2 -right-2 bg-white text-black text-xs font-bold w-4 h-4 rounded-full flex items-center justify-center">
@@ -109,8 +117,11 @@ export default function Navbar() {
               {user.role === 'seller' && (
                 <Link to="/seller" className="px-3 py-1 bg-white text-black text-[10px] font-bold tracking-widest uppercase hover:bg-gray-200 transition-colors rounded hidden lg:block">SELLER DASHBOARD</Link>
               )}
-              <div className="relative group">
-                <Link to="/dashboard" className="hover:text-white transition-colors h-16 flex items-center"><User size={20} /></Link>
+              {user.role === 'admin' && (
+                <Link to="/admin" className="px-3 py-1 bg-white text-black text-[10px] font-bold tracking-widest uppercase hover:bg-gray-200 transition-colors rounded hidden lg:block">ADMIN</Link>
+              )}
+              <div className="relative group hidden md:block">
+                <Link to="/dashboard" aria-label="My account" className="hover:text-white transition-colors h-16 flex items-center"><User size={20} /></Link>
                 <div className="absolute right-0 top-16 w-48 bg-black/95 border border-white/10 rounded-b-lg overflow-hidden py-2 shadow-2xl opacity-0 group-hover:opacity-100 pointer-events-none group-hover:pointer-events-auto transition-opacity">
                   <div className="px-4 py-2 border-b border-white/10 mb-2">
                     <p className="text-white text-sm font-bold truncate">{user.first_name || user.username}</p>
@@ -128,8 +139,37 @@ export default function Navbar() {
           ) : (
             <Link to="/login" className="hover:text-white transition-colors text-sm font-bold tracking-widest">LOGIN</Link>
           )}
+          <button className="md:hidden hover:text-white" aria-label="Menu" aria-expanded={menuOpen} onClick={() => setMenuOpen((open) => !open)}>
+            {menuOpen ? <X size={22} /> : <Menu size={22} />}
+          </button>
         </div>
       </div>
+
+      {menuOpen && (
+        <div className="md:hidden bg-black border-t border-white/10 px-4 py-4 max-h-[calc(100vh-4rem)] overflow-y-auto">
+          <form onSubmit={handleSearch} className="mb-4">
+            <input
+              type="search"
+              aria-label="Search products"
+              placeholder="Search products..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              className="w-full bg-white/5 border border-white/10 text-white px-4 py-2 rounded-full outline-none"
+            />
+          </form>
+          {[
+            ['/products', 'All products'],
+            ...categories.map((cat) => [`/shop/${cat.slug}`, cat.name]),
+            ...(user ? [['/dashboard', 'My profile'], ['/orders', 'Orders'], ['/dashboard/wishlist', 'Wishlist']] : []),
+            ...(user?.role === 'seller' ? [['/seller', 'Seller dashboard']] : []),
+            ...(user?.role === 'admin' ? [['/admin', 'Admin']] : []),
+            ['/contact', 'Contact'],
+          ].map(([to, label]) => (
+            <Link key={to} to={to} onClick={() => setMenuOpen(false)} className="block py-2.5 text-sm text-gray-200 uppercase tracking-widest">{label}</Link>
+          ))}
+          {user && <button onClick={handleLogout} className="py-2.5 text-sm text-red-500 uppercase tracking-widest">Logout</button>}
+        </div>
+      )}
     </nav>
   );
 }

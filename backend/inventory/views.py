@@ -12,12 +12,12 @@ from .serializers import (
     InventoryLogSerializer, StockReservationSerializer,
 )
 from products.models import ProductVariant
-from Stratosgarage.permissions import IsVerifiedSeller, IsAdminUser, IsVerifiedSellerOrBuyer
+from Stratosgarage.permissions import IsVerifiedSeller, IsAdminUser, IsSellerWithVerifiedEmail
 
 
 class VariantInventoryView(APIView):
     """GET/PATCH /api/inventory/<variant_id>/ — Seller manages own variant stock."""
-    permission_classes = [IsAuthenticated, IsVerifiedSellerOrBuyer]
+    permission_classes = [IsAuthenticated, IsSellerWithVerifiedEmail]
 
     def get(self, request, variant_id):
         variant = get_object_or_404(ProductVariant, pk=variant_id, product__seller__user=request.user)

@@ -1,6 +1,6 @@
 import React from 'react';
-import { useNavigate, useLocation } from 'react-router-dom';
-import { CheckCircle, Package, Truck, Calendar } from 'lucide-react';
+import { Navigate, useNavigate, useLocation } from 'react-router-dom';
+import { CheckCircle, Calendar } from 'lucide-react';
 import GlassCard from '../../components/ui/GlassCard';
 import Button from '../../components/ui/Button';
 import { motion } from 'framer-motion';
@@ -10,7 +10,11 @@ export default function OrderSuccess() {
   const location = useLocation();
 
   // Optionally read state passed from Checkout
-  const orderId = location.state?.orderId || `ORD-${Math.floor(100000 + Math.random() * 900000)}`;
+  const orderId = location.state?.orderId;
+  const isCod = location.state?.paymentMethod === 'cod';
+
+  // Opened directly, without an order: show the order list instead of a made-up number.
+  if (!orderId) return <Navigate to="/orders" replace />;
 
   const expectedDelivery = new Date();
   expectedDelivery.setDate(expectedDelivery.getDate() + 5);
@@ -36,10 +40,10 @@ export default function OrderSuccess() {
           </motion.div>
 
           <h1 className="text-4xl font-display font-bold text-white mb-2 uppercase tracking-widest">
-            Payment Successful
+            {isCod ? 'Order Placed' : 'Payment Successful'}
           </h1>
           <h2 className="text-2xl font-bold text-gray-300 mb-8 uppercase tracking-widest">
-            Order Confirmed
+            {isCod ? 'Pay on delivery' : 'Order Confirmed'}
           </h2>
 
           <div className="bg-black/50 border border-white/10 rounded-lg p-6 mb-8 text-left grid gap-6 md:grid-cols-2">
@@ -58,11 +62,11 @@ export default function OrderSuccess() {
           </div>
 
           <p className="text-gray-400 mb-8 max-w-lg mx-auto">
-            Thank you for your purchase. We have sent a confirmation email with your order summary to your registered email address.
+            Thank you for your purchase. A confirmation email with your order summary is on its way.
           </p>
 
           <div className="flex flex-col sm:flex-row items-center justify-center gap-4">
-            <Button variant="primary" onClick={() => navigate('/dashboard/orders')} className="w-full sm:w-auto px-8 py-3">
+            <Button variant="primary" onClick={() => navigate('/orders')} className="w-full sm:w-auto px-8 py-3">
               VIEW ORDERS
             </Button>
             <Button variant="outline" onClick={() => navigate('/products')} className="w-full sm:w-auto px-8 py-3">

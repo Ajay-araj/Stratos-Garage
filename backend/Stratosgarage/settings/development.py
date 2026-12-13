@@ -1,16 +1,12 @@
 from .base import *
 
 DEBUG = True
-ALLOWED_HOSTS = ['localhost', '127.0.0.1', '*']
+ALLOWED_HOSTS = ['*']
 
-# Disable secure cookies for local dev
+# Plain http on localhost
 CSRF_COOKIE_SECURE = False
 SESSION_COOKIE_SECURE = False
 SECURE_SSL_REDIRECT = False
 
-# Local memory cache or Redis
-CACHES = {
-    'default': {
-        'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
-    }
-}
+# Simulated payments are on by default locally until real Razorpay keys are added.
+DEMO_PAYMENTS = config('DEMO_PAYMENTS', default=True, cast=bool) and not RAZORPAY_ENABLED

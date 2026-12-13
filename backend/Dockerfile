@@ -52,7 +52,7 @@ RUN mkdir -p /app/media /app/staticfiles /app/logs
 
 # Copy and prepare entrypoint BEFORE switching users
 COPY entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
+RUN sed -i 's/\r$//' /entrypoint.sh && chmod +x /entrypoint.sh
 
 # Create non-root user and assign permissions
 RUN addgroup --system appgroup \

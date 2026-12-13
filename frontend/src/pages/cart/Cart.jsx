@@ -5,6 +5,7 @@ import { Trash2, Loader2, ShoppingBag } from 'lucide-react';
 import api from '../../services/api';
 import useCartStore from '../../store/useCartStore';
 import useAuthStore from '../../store/useAuthStore';
+import { getErrorMessage } from '../../utils/errors';
 import { formatINR } from '../../utils/currency';
 import GlassCard from '../../components/ui/GlassCard';
 import Button from '../../components/ui/Button';
@@ -56,7 +57,7 @@ export default function Cart() {
       await api.patch(`orders/cart/${itemId}/`, { quantity: newQty });
       await fetchCart();
     } catch (err) {
-      alert(err.response?.data?.error || 'Failed to update quantity.');
+      alert(getErrorMessage(err, 'Failed to update quantity.'));
       await fetchCart(); // re-sync with real backend state
     } finally {
       setUpdatingId(null);
@@ -119,7 +120,7 @@ export default function Cart() {
           <div className="lg:col-span-2 space-y-4">
             {items.map((item) => {
               const isUpdating = updatingId === item.id;
-              const imgSrc = item.thumbnail_url || 'https://via.placeholder.com/100?text=No+Image';
+              const imgSrc = item.thumbnail_url || '/placeholder.svg';
               const attrs  = item.variant?.attributes ?? [];
 
               return (
@@ -182,7 +183,7 @@ export default function Cart() {
                 )}
                 <div className="flex justify-between text-gray-300 border-b border-white/10 pb-4">
                   <span>Shipping</span>
-                  <span>Calculated at checkout</span>
+                  <span>Free</span>
                 </div>
               </div>
 

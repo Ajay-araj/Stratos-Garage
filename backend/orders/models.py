@@ -32,16 +32,31 @@ class Cart(models.Model):
         valid, _ = self.coupon.is_valid()
         if not valid:
             return 0
-        sub = self.subtotal
-        if sub < self.coupon.min_order_value:
+        if self.subtotal < self.coupon.min_order_value:
             return 0
+        sub = self._coupon_subtotal()
         if self.coupon.discount_type == 'percentage':
             discount = sub * self.coupon.discount_value / 100
             if self.coupon.max_discount_amount:
                 discount = min(discount, self.coupon.max_discount_amount)
         else:
-            discount = self.coupon.discount_value
+            discount = min(self.coupon.discount_value, sub)
         return round(discount, 2)
+
+    def _coupon_subtotal(self):
+        """Part of the cart the coupon applies to (whole cart, one category or one product)."""
+        coupon = self.coupon
+        if coupon.apply_to == 'all':
+            return self.subtotal
+        items = self.items.select_related('variant__product__category')
+        if coupon.apply_to == 'product':
+            return sum(i.subtotal for i in items if i.variant.product_id == coupon.applicable_product_id)
+        return sum(
+            i.subtotal for i in items
+            if i.variant.product.category_id and coupon.applicable_category_id in (
+                i.variant.product.category_id, i.variant.product.category.parent_id,
+            )
+        )
 
     @property
     def total(self):
@@ -90,6 +105,11 @@ class Order(models.Model):
         ('partially_refunded', 'Partially Refunded'),
     ]
 
+    PAYMENT_METHODS = [
+        ('razorpay', 'Online (Razorpay)'),
+        ('cod', 'Cash on Delivery'),
+    ]
+
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.PROTECT,
@@ -112,6 +132,8 @@ class Order(models.Model):
 
     order_status = models.CharField(max_length=25, choices=ORDER_STATUS, default='pending', db_index=True)
     payment_status = models.CharField(max_length=25, choices=PAYMENT_STATUS, default='pending', db_index=True)
+
+    payment_method = models.CharField(max_length=20, choices=PAYMENT_METHODS, default='razorpay')
 
     # Shipping snapshot
     shipping_name = models.CharField(max_length=255, blank=True, default='')
@@ -174,7 +196,7 @@ class OrderItem(models.Model):
     product_name = models.CharField(max_length=255)
     variant_sku = models.CharField(max_length=100, blank=True, default='')
     variant_description = models.CharField(max_length=500, blank=True, default='')
-    product_image = models.URLField(blank=True, default='')
+    product_image = models.URLField(max_length=500, blank=True, default='')
 
     quantity = models.PositiveIntegerField()
     unit_price = models.DecimalField(max_digits=10, decimal_places=2)

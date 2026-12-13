@@ -31,3 +31,9 @@ build/
 htmlcov/
 *.zip
 nginx/ssl/
+tests/
+clean_products.py
+diagnose_cart.py
+diagnose_revenue.py
+fix_categories.py
+update_seller.py

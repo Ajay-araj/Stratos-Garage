@@ -7,6 +7,7 @@ const Button = React.forwardRef(({
   variant = 'primary', 
   size = 'md', 
   isLoading, 
+  disabled,
   children, 
   ...props 
 }, ref) => {
@@ -14,6 +15,7 @@ const Button = React.forwardRef(({
   
   const variants = {
     primary: "bg-white text-black hover:bg-gray-200 hover:shadow-neon active:scale-95",
+    secondary: "bg-white/10 border border-white/20 text-white hover:bg-white/20 active:scale-95",
     outline: "border border-white/30 text-white hover:border-white hover:bg-white/5 active:scale-95",
     ghost: "text-white hover:bg-white/10 active:scale-95",
     danger: "bg-red-600 text-white hover:bg-red-700 hover:shadow-[0_0_15px_rgba(220,38,38,0.5)] active:scale-95"
@@ -29,7 +31,7 @@ const Button = React.forwardRef(({
   return (
     <button
       ref={ref}
-      disabled={isLoading || props.disabled}
+      disabled={isLoading || disabled}
       className={twMerge(clsx(baseStyles, variants[variant], sizes[size], className))}
       {...props}
     >

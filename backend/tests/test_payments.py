@@ -189,6 +189,20 @@ class TestPaymentVerify:
         })
         assert resp.status_code == status.HTTP_400_BAD_REQUEST
 
+    def test_verify_rejects_cod_payment(self, buyer_client, placed_order, buyer):
+        """A buyer must not be able to mark a cash order as paid."""
+        payment = self._create_payment(placed_order, buyer)
+        payment.payment_gateway = 'cod'
+        payment.save()
+        resp = buyer_client.post(self.url, {
+            'gateway_order_id': payment.gateway_order_id,
+            'gateway_payment_id': 'pay_X',
+            'gateway_signature': 'sig',
+        })
+        assert resp.status_code == status.HTTP_400_BAD_REQUEST
+        placed_order.refresh_from_db()
+        assert placed_order.payment_status == 'pending'
+
     def test_verify_requires_auth(self, api_client, placed_order, buyer):
         self._create_payment(placed_order, buyer)
         resp = api_client.post(self.url, {
@@ -268,6 +282,11 @@ class TestRazorpayWebhook:
             HTTP_X_RAZORPAY_SIGNATURE='bad_signature',
         )
         assert resp.status_code == status.HTTP_400_BAD_REQUEST
+
+    def test_rejected_when_secret_not_configured(self, api_client, settings):
+        settings.RAZORPAY_WEBHOOK_SECRET = ''
+        resp = self._post_webhook(api_client, {'event': 'payment.captured'}, secret='')
+        assert resp.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
 
     def test_missing_signature_header_rejected(self, api_client):
         body = json.dumps({'event': 'payment.captured'}).encode()
@@ -360,6 +379,15 @@ class TestRefund:
                 {'amount': '9999999.00', 'reason': 'Excess'},
             )
         assert resp.status_code == status.HTTP_400_BAD_REQUEST
+
+    def test_refunds_cannot_exceed_payment_in_total(self, admin_client, placed_order, completed_payment):
+        url = f'/api/payments/{placed_order.order_number}/refund/'
+        with patch('payments.views._get_razorpay_client') as mock_client_fn:
+            mock_client_fn.return_value.payment.refund.return_value = {'id': 'rfnd_1', 'status': 'processed'}
+            first = admin_client.post(url, {'amount': '6000.00', 'reason': 'Damaged'})
+            second = admin_client.post(url, {'amount': '6000.00', 'reason': 'Damaged'})
+        assert first.status_code == status.HTTP_201_CREATED
+        assert second.status_code == status.HTTP_400_BAD_REQUEST
 
     def test_refund_zero_amount_rejected(self, admin_client, placed_order, completed_payment):
         with patch('payments.views._get_razorpay_client') as mock_client_fn:

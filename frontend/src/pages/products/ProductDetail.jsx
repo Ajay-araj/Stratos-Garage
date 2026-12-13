@@ -6,6 +6,7 @@ import useCartStore from '../../store/useCartStore';
 import useAuthStore from '../../store/useAuthStore';
 import Button from '../../components/ui/Button';
 import GlassCard from '../../components/ui/GlassCard';
+import { getErrorMessage } from '../../utils/errors';
 import { formatINR } from '../../utils/currency';
 import { motion } from 'framer-motion';
 import { ShoppingCart, Zap, Check, Heart } from 'lucide-react';
@@ -13,7 +14,7 @@ import { ShoppingCart, Zap, Check, Heart } from 'lucide-react';
 export default function ProductDetail() {
   const { id } = useParams();
   const { user } = useAuthStore();
-  const { incrementCount } = useCartStore();
+  const setItemCount = useCartStore((state) => state.setItemCount);
   const [quantity, setQuantity] = useState(1);
   const [selectedVariantIdx, setSelectedVariantIdx] = useState(0);
   const [addStatus, setAddStatus] = useState(null); // null | 'adding' | 'success' | 'error'
@@ -40,7 +41,10 @@ export default function ProductDetail() {
   const displayPrice = selectedVariant?.price ?? product?.price;
 
   const addToBackendCart = async () => {
-    if (!user) { navigate('/login'); return false; }
+    if (!user) {
+      navigate('/login', { state: { from: `/products/${id}` } });
+      return false;
+    }
     
     const payload = { quantity };
     if (selectedVariant) {
@@ -50,19 +54,20 @@ export default function ProductDetail() {
     }
     
     await api.post('orders/cart/add/', payload);
-    incrementCount();
+    const { data: cart } = await api.get('orders/cart/');
+    setItemCount(cart.item_count ?? 0);
     return true;
   };
 
   const handleAddToCart = async () => {
     setAddStatus('adding');
     try {
-      await addToBackendCart();
-      setAddStatus('success');
+      const added = await addToBackendCart();
+      setAddStatus(added ? 'success' : null);
       setTimeout(() => setAddStatus(null), 2000);
     } catch (err) {
       setAddStatus('error');
-      alert(err.response?.data?.error || 'Failed to add to cart.');
+      alert(getErrorMessage(err, 'Failed to add to cart.'));
       setTimeout(() => setAddStatus(null), 2000);
     }
   };
@@ -72,7 +77,7 @@ export default function ProductDetail() {
       const ok = await addToBackendCart();
       if (ok) navigate('/checkout');
     } catch (err) {
-      alert(err.response?.data?.error || 'Failed to add to cart.');
+      alert(getErrorMessage(err, 'Failed to add to cart.'));
     }
   };
 
@@ -90,7 +95,7 @@ export default function ProductDetail() {
         await api.post('/wishlist/add/', { product_id: product.id });
         setInWishlist(true);
       }
-    } catch (err) {
+    } catch {
       alert('Failed to update wishlist.');
     } finally {
       setWishlistLoading(false);
@@ -123,7 +128,7 @@ export default function ProductDetail() {
         <motion.div initial={{ opacity: 0, x: -20 }} animate={{ opacity: 1, x: 0 }}>
           <GlassCard className="aspect-square bg-gray-900 overflow-hidden rounded-xl">
             <img
-              src={product?.image || 'https://via.placeholder.com/800?text=No+Image'}
+              src={product?.image || '/placeholder.svg'}
               alt={product?.name}
               className="w-full h-full object-cover"
             />

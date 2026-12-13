@@ -70,18 +70,17 @@ class IsVerifiedSeller(permissions.BasePermission):
         except AttributeError:
             return False
 
-class IsVerifiedSellerOrBuyer(permissions.BasePermission):
+
+class IsSellerWithVerifiedEmail(permissions.BasePermission):
     """
-    Allows any authenticated user whose email is verified AND whose role is
-    'seller' or 'buyer'. We intentionally do NOT check seller_profile.is_verified
-    here — that strict check belongs only on financial/payout endpoints
-    (use IsVerifiedSeller for those). Product creation auto-creates the Seller
-    stub, so the DB record may not exist yet when this permission runs.
+    Seller accounts with a verified email, even before their store is approved.
+    The store (Seller row) is created with the first product, so it may not exist yet.
+    Use IsVerifiedSeller for money-related endpoints.
     """
-    message = "You must be a verified seller or a buyer to perform this action."
+    message = "You need a seller account to do this."
 
     def has_permission(self, request, view):
         user = request.user
-        if not (user and user.is_authenticated and user.is_email_verified):
-            return False
-        return user.role in ('seller', 'buyer')
+        return bool(
+            user and user.is_authenticated and user.role == 'seller' and user.is_email_verified
+        )

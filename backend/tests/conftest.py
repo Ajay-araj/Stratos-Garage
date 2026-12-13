@@ -4,10 +4,28 @@ All fixtures use transactional rollback — no test-to-test leakage.
 """
 import pytest
 from decimal import Decimal
+from django.core.cache import cache
 from django.utils import timezone
 from datetime import timedelta
 from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import RefreshToken
+
+
+# ─── Isolation from real services ─────────────────────────────────────────────
+
+@pytest.fixture(autouse=True)
+def safe_environment(settings, monkeypatch):
+    """Dummy keys, no real emails, and throttle counters reset for every test."""
+    settings.RAZORPAY_KEY_ID = 'rzp_test_dummy'
+    settings.RAZORPAY_KEY_SECRET = 'test_secret'
+    settings.RAZORPAY_WEBHOOK_SECRET = 'test_secret'
+    settings.DEMO_PAYMENTS = False
+    settings.USE_CELERY = False
+    cache.clear()
+
+    # Run email tasks inline: threads would use a second database/outbox.
+    from users import email_utils
+    monkeypatch.setattr(email_utils, '_dispatch', lambda task, **kwargs: email_utils._run(task, kwargs))
 
 
 # ─── API Client ───────────────────────────────────────────────────────────────
@@ -23,7 +41,7 @@ def api_client():
 def buyer(db, django_user_model):
     return django_user_model.objects.create_user(
         username='buyer1', email='buyer1@test.com',
-        password='TestPass123!', role='buyer',
+        password='TestPass123!', role='buyer', is_email_verified=True,
     )
 
 
@@ -31,7 +49,7 @@ def buyer(db, django_user_model):
 def buyer2(db, django_user_model):
     return django_user_model.objects.create_user(
         username='buyer2', email='buyer2@test.com',
-        password='TestPass123!', role='buyer',
+        password='TestPass123!', role='buyer', is_email_verified=True,
     )
 
 
@@ -39,7 +57,7 @@ def buyer2(db, django_user_model):
 def seller_user(db, django_user_model):
     return django_user_model.objects.create_user(
         username='seller1', email='seller1@test.com',
-        password='TestPass123!', role='seller',
+        password='TestPass123!', role='seller', is_email_verified=True,
     )
 
 
@@ -48,7 +66,7 @@ def seller_user2(db, django_user_model):
     """A second seller — used to test cross-seller isolation."""
     return django_user_model.objects.create_user(
         username='seller2', email='seller2@test.com',
-        password='TestPass123!', role='seller',
+        password='TestPass123!', role='seller', is_email_verified=True,
     )
 
 
@@ -64,7 +82,7 @@ def unverified_seller_user(db, django_user_model):
 def admin_user(db, django_user_model):
     return django_user_model.objects.create_user(
         username='admin1', email='admin1@test.com',
-        password='TestPass123!', role='admin', is_staff=True,
+        password='TestPass123!', role='admin', is_staff=True, is_email_verified=True,
     )
 
 
@@ -337,7 +355,7 @@ def completed_payment(db, placed_order, buyer):
     """A completed Razorpay payment linked to placed_order."""
     from payments.models import Payment
     placed_order.payment_status = 'completed'
-    placed_order.order_status = 'confirmed'
+    placed_order.order_status = 'payment_confirmed'
     placed_order.save(update_fields=['payment_status', 'order_status', 'updated_at'])
     return Payment.objects.create(
         order=placed_order,

@@ -1,14 +1,17 @@
 import logging
+import uuid
 from datetime import timedelta
 
 from rest_framework.views import APIView
 from rest_framework.response import Response
-from rest_framework.permissions import IsAuthenticated, AllowAny
-from rest_framework.authentication import BasicAuthentication
+from rest_framework.permissions import IsAuthenticated
 from rest_framework import status
 from django.shortcuts import get_object_or_404
 from django.db import transaction
 from django.db.models import F
+from django.db.models.functions import Greatest
+from django.conf import settings
+from django.http import HttpResponse
 from django.utils import timezone
 
 from .models import Cart, CartItem, Order, OrderItem, Notification, Shipment
@@ -18,21 +21,17 @@ from .serializers import (
 )
 from products.models import Product, ProductVariant, Coupon
 from inventory.models import Inventory, InventoryLog, StockReservation
-from sellers.models import Seller as SellerModel
+from inventory.services import release_expired_reservations, release_reserved_stock
+from payments.models import Payment
+from users.email_utils import dispatch_order_status_email
+from .services import (
+    CANCELLABLE_STATUSES, CLOSED_STATUSES, cancel_order, mark_order_paid,
+    notify as _notify, send_new_order_emails,
+)
 
 logger = logging.getLogger(__name__)
 
 CART_RESERVATION_MINUTES = 30
-
-
-def _notify(user, notification_type, title, message, order=None):
-    Notification.objects.create(
-        user=user,
-        notification_type=notification_type,
-        title=title,
-        message=message,
-        related_order=order,
-    )
 
 
 def _release_cart_item_reservations(cart_item):
@@ -44,9 +43,7 @@ def _release_cart_item_reservations(cart_item):
     total_released = sum(r.quantity_reserved for r in reservations)
     if total_released:
         reservations.update(is_released=True)
-        Inventory.objects.filter(variant=cart_item.variant).update(
-            quantity_reserved=F('quantity_reserved') - total_released
-        )
+        release_reserved_stock(cart_item.variant_id, total_released)
 
 
 # ─── Cart ─────────────────────────────────────────────────────────────────────
@@ -83,13 +80,16 @@ class CartAddView(APIView):
             return Response({'error': 'Quantity must be at least 1.'}, status=status.HTTP_400_BAD_REQUEST)
 
         if variant_id:
-            variant = get_object_or_404(ProductVariant, pk=variant_id, is_active=True)
+            variant = get_object_or_404(
+                ProductVariant, pk=variant_id, is_active=True, product__is_active=True,
+            )
         else:
             product = get_object_or_404(Product, pk=product_id, is_active=True)
             variant = product.variants.filter(is_active=True).first()
             if not variant:
                 return Response({'error': 'No variants available for this product.'}, status=status.HTTP_400_BAD_REQUEST)
 
+        release_expired_reservations([variant.pk])
         with transaction.atomic():
             inventory = Inventory.objects.select_for_update().filter(variant=variant).first()
             if not inventory:
@@ -154,7 +154,7 @@ class CartAddView(APIView):
                     quantity_reserved=F('quantity_reserved') + quantity
                 )
 
-        return Response(CartItemSerializer(item).data, status=status.HTTP_200_OK)
+        return Response(CartItemSerializer(item, context={'request': request}).data, status=status.HTTP_200_OK)
 
 
 class CartItemUpdateView(APIView):
@@ -171,6 +171,7 @@ class CartItemUpdateView(APIView):
         if quantity < 1:
             return Response({'error': 'Quantity must be at least 1.'}, status=status.HTTP_400_BAD_REQUEST)
 
+        release_expired_reservations([item.variant_id])
         with transaction.atomic():
             inventory = Inventory.objects.select_for_update().filter(variant=item.variant).first()
             if not inventory:
@@ -207,7 +208,7 @@ class CartItemUpdateView(APIView):
             item.quantity = quantity
             item.save(update_fields=['quantity'])
 
-        return Response(CartItemSerializer(item).data)
+        return Response(CartItemSerializer(item, context={'request': request}).data)
 
     def delete(self, request, pk):
         cart = get_object_or_404(Cart, user=request.user)
@@ -235,7 +236,7 @@ class CartApplyCouponView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
-        code = request.data.get('code', '').strip().upper()
+        code = str(request.data.get('code') or '').strip().upper()
         cart, _ = Cart.objects.get_or_create(user=request.user)
 
         if not code:
@@ -248,11 +249,18 @@ class CartApplyCouponView(APIView):
         if not valid:
             return Response({'error': msg}, status=status.HTTP_400_BAD_REQUEST)
 
-        used_times = Order.objects.filter(user=request.user, coupon=coupon).count()
+        used_times = Order.objects.filter(
+            user=request.user, coupon=coupon,
+        ).exclude(order_status='cancelled').count()
         if used_times >= coupon.per_user_limit:
             return Response({'error': 'You have already used this coupon.'}, status=status.HTTP_400_BAD_REQUEST)
 
         cart.coupon = coupon
+        if cart.items.exists() and cart.discount_amount <= 0:
+            return Response(
+                {'error': 'This coupon does not apply to the items in your cart.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         cart.save(update_fields=['coupon'])
         return Response({'message': f"Coupon '{code}' applied.", 'discount': str(cart.discount_amount)})
 
@@ -263,200 +271,134 @@ class PlaceOrderView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
-        try:
-            shipping_serializer = ShippingAddressSerializer(data=request.data)
-            if not shipping_serializer.is_valid():
-                return Response(shipping_serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        shipping_serializer = ShippingAddressSerializer(data=request.data)
+        shipping_serializer.is_valid(raise_exception=True)
 
-            cart = get_object_or_404(
-                Cart.objects.prefetch_related(
-                    'items__variant__inventory',
-                    'items__variant__product__seller',
-                    'items__variant__product__images',
-                    'items__variant__attributes__attribute_type',
-                    'coupon',
-                ),
-                user=request.user,
+        payment_method = str(request.data.get('payment_method') or 'razorpay').lower()
+        if payment_method not in dict(Order.PAYMENT_METHODS):
+            return Response({'error': 'Invalid payment method.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        cart = get_object_or_404(Cart, user=request.user)
+        release_expired_reservations(list(cart.items.values_list('variant_id', flat=True)))
+
+        with transaction.atomic():
+            # Locking the cart makes a double-clicked "Place order" wait, then find it empty.
+            cart = Cart.objects.select_for_update().get(pk=cart.pk)
+            items = list(
+                cart.items
+                .select_related('variant__product__seller')
+                .prefetch_related('variant__product__images', 'variant__attributes__attribute_type')
             )
-            
-            # Use prefetched items instead of making a new query which can cause JOIN issues
-            items = list(cart.items.all())
-
             if not items:
                 return Response({'error': 'Your cart is empty.'}, status=status.HTTP_400_BAD_REQUEST)
 
-            payment_method_input = request.data.get('payment_method', 'razorpay')
+            inventories = {
+                inv.variant_id: inv
+                for inv in Inventory.objects.select_for_update()
+                .filter(variant_id__in=[item.variant_id for item in items]).order_by('variant_id')
+            }
+            # Stock this buyer already holds through their own cart.
+            own_reserved = {}
+            for res in StockReservation.objects.filter(cart_item__in=items, is_released=False):
+                own_reserved[res.variant_id] = own_reserved.get(res.variant_id, 0) + res.quantity_reserved
 
-            with transaction.atomic():
-                # Lock all inventories atomically before any write
-                variant_ids = [item.variant_id for item in items]
-                locked_inventories = {
-                    inv.variant_id: inv
-                    for inv in Inventory.objects.select_for_update().filter(variant_id__in=variant_ids)
-                }
-
-                # Re-validate stock under the lock
-                for item in items:
-                    inv = locked_inventories.get(item.variant_id)
-                    sellable = inv.quantity_sellable if inv else 0
-                    if not inv or sellable < item.quantity:
-                        transaction.set_rollback(True)
-                        return Response(
-                            {'error': f"Only {sellable} units of '{item.variant.product.name}' available."},
-                            status=status.HTTP_400_BAD_REQUEST,
-                        )
-
-                subtotal = cart.subtotal
-                discount = cart.discount_amount
-                total = cart.total
-                shipping = shipping_serializer.validated_data
-
-                expected_delivery_date = timezone.now().date() + timedelta(days=5)
-
-                order_kwargs = {
-                    'user': request.user,
-                    'coupon': cart.coupon,
-                    'coupon_code': cart.coupon.code if cart.coupon else '',
-                    'coupon_discount': discount,
-                    'subtotal': subtotal,
-                    'total_price': total,
-                    'expected_delivery': expected_delivery_date,
-                }
-                
-                if payment_method_input == 'cod':
-                    order_kwargs['payment_method'] = 'COD'
-                    order_kwargs['payment_status'] = 'PENDING'
-                    order_kwargs['order_status'] = 'Pending'
-
-                order = Order.objects.create(**order_kwargs, **shipping)
-
-                for item in items:
-                    product = item.variant.product
-                    seller = product.seller
-                    image_url = ''
-                    # Use prefetch cache — do NOT call .filter() which bypasses prefetch
-                    product_images = list(product.images.all())
-                    primary_img = (
-                        next((img for img in product_images if img.is_primary), None)
-                        or (product_images[0] if product_images else None)
+            for item in items:
+                name = item.variant.product.name
+                if not (item.variant.is_active and item.variant.product.is_active):
+                    return Response(
+                        {'error': f"'{name}' is no longer available. Please remove it from your cart."},
+                        status=status.HTTP_400_BAD_REQUEST,
                     )
-                    if primary_img:
-                        try:
-                            image_url = request.build_absolute_uri(primary_img.image.url)
-                        except Exception:
-                            image_url = ''
+                inv = inventories.get(item.variant_id)
+                sellable = 0
+                if inv:
+                    others = max(inv.quantity_reserved - own_reserved.get(item.variant_id, 0), 0)
+                    sellable = max(inv.quantity_available - others, 0)
+                if sellable < item.quantity:
+                    return Response(
+                        {'error': f"Only {sellable} units of '{name}' available."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
 
-                    # Use prefetch cache — .all() hits cache; .select_related() would bypass it
-                    attr_str = ', '.join(
+            discount = cart.discount_amount
+            coupon = cart.coupon if discount else None
+            order = Order.objects.create(
+                user=request.user,
+                coupon=coupon,
+                coupon_code=coupon.code if coupon else '',
+                coupon_discount=discount,
+                subtotal=cart.subtotal,
+                total_price=cart.total,
+                payment_method=payment_method,
+                expected_delivery=timezone.localdate() + timedelta(days=5),
+                **shipping_serializer.validated_data,
+            )
+
+            for item in items:
+                product = item.variant.product
+                images = list(product.images.all())
+                primary = next((img for img in images if img.is_primary), None) or (images[0] if images else None)
+                image_url = request.build_absolute_uri(primary.image.url) if primary and primary.image else ''
+
+                OrderItem.objects.create(
+                    order=order,
+                    variant=item.variant,
+                    seller=product.seller,
+                    product_name=product.name,
+                    variant_sku=item.variant.sku,
+                    variant_description=', '.join(
                         f"{va.attribute_type.display_name}: {va.value}"
                         for va in item.variant.attributes.all()
-                    )
-
-                    OrderItem.objects.create(
-                        order=order,
-                        variant=item.variant,
-                        seller=seller,
-                        product_name=product.name,
-                        variant_sku=item.variant.sku,
-                        variant_description=attr_str,
-                        product_image=image_url,
-                        quantity=item.quantity,
-                        unit_price=item.variant.price,
-                    )
-
-                    # Atomic deduction under the select_for_update lock
-                    inv = locked_inventories[item.variant_id]
-                    Inventory.objects.filter(pk=inv.pk).update(
-                        quantity_available=F('quantity_available') - item.quantity,
-                        quantity_reserved=F('quantity_reserved') - item.quantity,
-                    )
-
-                    InventoryLog.objects.create(
-                        variant=item.variant,
-                        change_quantity=-item.quantity,
-                        reason='purchase',
-                        reference_order=order,
-                        performed_by=request.user,
-                    )
-
-                    # Release stock reservations for this cart item
-                    StockReservation.objects.filter(
-                        cart_item=item, is_released=False
-                    ).update(is_released=True)
-
-                    # Seller sales logic moved to MarkOrderPaidView
-
-                # Update coupon usage
-                if cart.coupon:
-                    Coupon.objects.filter(pk=cart.coupon.pk).update(
-                        times_used=F('times_used') + 1
-                    )
-
-                # Clear cart
-                cart.items.all().delete()
-                cart.coupon = None
-                cart.save(update_fields=['coupon'])
-
-            # Prepare summary strings for emails
-            items_summary_buyer = "<br>".join(
-                f"{item.quantity}x {item.variant.product.name} (₹{item.variant.price})" for item in items
-            )
-            shipping_address_str = f"{order.shipping_address_line1}, {order.shipping_city}, {order.shipping_state} {order.shipping_pincode}"
-
-            try:
-                from users.tasks import send_order_confirmation_email_task, send_seller_new_order_email_task
-                send_order_confirmation_email_task.delay(
-                    user_email=request.user.email,
-                    first_name=request.user.username,
-                    order_id=order.order_number,
-                    order_total=str(order.total_price),
-                    items_summary=items_summary_buyer + f"<br><br><b>Expected Delivery:</b> {order.expected_delivery.strftime('%d %B %Y')}" if order.expected_delivery else items_summary_buyer,
+                    )[:500],
+                    product_image=image_url if len(image_url) <= 500 else '',
+                    quantity=item.quantity,
+                    unit_price=item.variant.price,
+                )
+                Inventory.objects.filter(variant_id=item.variant_id).update(
+                    quantity_available=F('quantity_available') - item.quantity,
+                    quantity_reserved=Greatest(
+                        F('quantity_reserved') - own_reserved.get(item.variant_id, 0), 0,
+                    ),
+                )
+                InventoryLog.objects.create(
+                    variant=item.variant, change_quantity=-item.quantity, reason='purchase',
+                    reference_order=order, performed_by=request.user,
                 )
 
-                # Notify each seller
-                seller_items = {}
-                for item in items:
-                    seller = item.variant.product.seller
-                    if seller not in seller_items:
-                        seller_items[seller] = []
-                    seller_items[seller].append(item)
+            StockReservation.objects.filter(cart_item__in=items, is_released=False).update(is_released=True)
 
-                for seller, s_items in seller_items.items():
-                    s_summary = "<br>".join(f"{i.quantity}x {i.variant.product.name}" for i in s_items)
-                    send_seller_new_order_email_task.delay(
-                        seller_email=seller.user.email,
-                        seller_store_name=seller.store_name,
-                        buyer_name=request.user.username,
-                        order_id=order.order_number,
-                        items_summary=s_summary,
-                        shipping_address=shipping_address_str,
-                    )
-            except Exception as e:
-                logger.error(f"Failed to queue emails: {e}")
+            if coupon:
+                Coupon.objects.filter(pk=coupon.pk).update(times_used=F('times_used') + 1)
 
-            logger.info(f"Order {order.order_number} placed by {request.user.username}")
+            if payment_method == 'cod':
+                Payment.objects.create(
+                    order=order, user=request.user, payment_gateway='cod', payment_method='cod',
+                    gateway_order_id=f'COD_{uuid.uuid4().hex[:12].upper()}',
+                    amount=order.total_price, status='pending',
+                )
+
+            cart.items.all().delete()
+            cart.coupon = None
+            cart.save(update_fields=['coupon'])
+
             _notify(
                 request.user, 'order_placed',
                 f"Order #{order.order_number} Placed!",
                 f"Your order has been placed successfully. Total: ₹{order.total_price}",
                 order=order,
             )
-            return Response(
-                {
-                    'success': True,
-                    'message': 'Order Placed Successfully',
-                    'order': OrderSerializer(
-                        Order.objects.prefetch_related('items', 'shipment').get(pk=order.pk)
-                    ).data,
-                },
-                status=status.HTTP_201_CREATED,
-            )
-        except Exception as e:
-            print(e)
-            return Response(
-                {"error": "Unable to place order"},
-                status=500
-            )
+
+        logger.info('Order %s placed by user %s', order.order_number, request.user.pk)
+        if payment_method == 'cod':  # online orders are confirmed by email once paid
+            send_new_order_emails(order)
+        return Response(
+            {
+                'success': True,
+                'message': 'Order Placed Successfully',
+                'order': OrderSerializer(order).data,
+            },
+            status=status.HTTP_201_CREATED,
+        )
 
 
 class OrderListView(APIView):
@@ -489,27 +431,15 @@ class OrderCancelView(APIView):
 
     def post(self, request, order_number):
         order = get_object_or_404(Order, order_number=order_number, user=request.user)
-        if order.order_status not in ('pending', 'payment_confirmed'):
+        order = cancel_order(
+            order.pk, performed_by=request.user, log_reason='return',
+            allowed_statuses=CANCELLABLE_STATUSES,
+        )
+        if order is None:
             return Response(
                 {'error': 'Only pending or confirmed orders can be cancelled.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        with transaction.atomic():
-            order.order_status = 'cancelled'
-            order.save(update_fields=['order_status', 'updated_at'])
-
-            for item in order.items.select_related('variant').all():
-                if item.variant:
-                    Inventory.objects.filter(variant=item.variant).update(
-                        quantity_available=F('quantity_available') + item.quantity
-                    )
-                    InventoryLog.objects.create(
-                        variant=item.variant,
-                        change_quantity=item.quantity,
-                        reason='return',
-                        reference_order=order,
-                        performed_by=request.user,
-                    )
 
         _notify(
             request.user, 'order_cancelled',
@@ -517,17 +447,13 @@ class OrderCancelView(APIView):
             "Your order has been cancelled and stock restored.",
             order=order,
         )
-        try:
-            from users.tasks import send_order_status_email_task
-            send_order_status_email_task.delay(
-                user_email=request.user.email,
-                first_name=request.user.username,
-                order_id=order.order_number,
-                status='cancelled',
-                message='Your order has been cancelled successfully. Any applicable refunds will be processed soon.'
-            )
-        except Exception as e:
-            logger.error(f"Failed to queue cancellation email: {e}")
+        dispatch_order_status_email(
+            user_email=request.user.email,
+            first_name=request.user.first_name or request.user.username,
+            order_id=order.order_number,
+            status='cancelled',
+            message='Your order has been cancelled successfully. Any applicable refund will be processed soon.',
+        )
         return Response({'message': 'Order cancelled.', 'order': OrderSerializer(order).data})
 
 
@@ -541,7 +467,7 @@ class ReturnRequestView(APIView):
                 {'error': 'Only delivered orders can be returned.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        reason = request.data.get('reason', '').strip()
+        reason = str(request.data.get('reason') or '').strip()
         if not reason:
             return Response({'error': 'Return reason is required.'}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -573,87 +499,73 @@ class SellerOrderListView(APIView):
 
 
 class SellerOrderStatusView(APIView):
+    """PATCH — a seller moves an order forward, or cancels it before it ships."""
     permission_classes = [IsAuthenticated]
+
+    FLOW = ['pending', 'payment_confirmed', 'packed', 'shipped', 'out_for_delivery', 'delivered']
+    MESSAGES = {
+        'packed': 'Your order is packed and ready to be shipped.',
+        'shipped': 'Your order is on the way.',
+        'out_for_delivery': 'Your order is out for delivery.',
+        'delivered': 'Your order has been delivered. Enjoy your ride!',
+        'cancelled': 'Your order has been cancelled by the seller.',
+    }
+
+    @staticmethod
+    def _bad(message):
+        return Response({'error': message}, status=status.HTTP_400_BAD_REQUEST)
 
     def patch(self, request, order_number):
         if getattr(request.user, 'role', '') != 'seller' or not hasattr(request.user, 'seller_profile'):
             return Response({'error': 'Permission denied.'}, status=status.HTTP_403_FORBIDDEN)
-            
-        # Get order
-        orders = Order.objects.filter(order_number=order_number, items__seller=request.user.seller_profile).distinct()
-        if not orders.exists():
-            return Response({'error': 'Not found'}, status=status.HTTP_404_NOT_FOUND)
-        order = orders.first()
-        
-        new_status = request.data.get('status')
-        valid_statuses = [choice[0] for choice in Order.ORDER_STATUS]
-        
-        if new_status in valid_statuses:
-            if new_status == 'payment_confirmed' and order.payment_status != 'completed':
-                order.payment_status = 'completed'
-                order.save(update_fields=['payment_status'])
-                
-            advanced_statuses = ['packed', 'shipped', 'out_for_delivery', 'delivered']
-            if new_status in advanced_statuses and order.payment_status != 'completed':
-                return Response(
-                    {'error': f'Cannot update order status to {new_status}. Payment must be completed first.'},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
-                
-            old_status = order.order_status
-            order.order_status = new_status
-            
-            if old_status != 'cancelled' and new_status == 'cancelled':
-                # Restore stock ONLY ONCE
-                with transaction.atomic():
-                    for item in order.items.select_related('variant').all():
-                        if item.variant:
-                            Inventory.objects.filter(variant=item.variant).update(
-                                quantity_available=F('quantity_available') + item.quantity
-                            )
-                            InventoryLog.objects.create(
-                                variant=item.variant,
-                                change_quantity=item.quantity,
-                                reason='manual_adjustment',
-                                reference_order=order,
-                                performed_by=request.user,
-                            )
-            
-            order.save(update_fields=['order_status', 'updated_at'])
-            
-            # Send specific emails if marked packed/shipped/delivered
-            if new_status in ['packed', 'shipped', 'delivered']:
-                message_map = {
-                    'packed': 'Your order is packed and ready to be shipped.',
-                    'shipped': 'Your order is on the way.',
-                    'delivered': 'Your order has been delivered. Enjoy your ride!'
-                }
-                
-                _notify(order.user, f'order_{new_status}', f"Order #{order.order_number} {new_status.capitalize()}!", message_map[new_status], order=order)
-                
-                try:
-                    from users.tasks import send_order_status_email_task
-                    send_order_status_email_task.delay(
-                        user_email=order.user.email,
-                        first_name=order.user.username,
-                        order_id=order.order_number,
-                        status=new_status,
-                        message=message_map[new_status]
-                    )
-                except Exception as e:
-                    logger.error(f"Failed to queue status update email: {e}")
-            elif new_status == 'cancelled':
-                _notify(order.user, 'order_cancelled', f"Order #{order.order_number} Cancelled", "Your order has been cancelled by the seller.", order=order)
-                try:
-                    from users.tasks import send_order_status_email_task
-                    send_order_status_email_task.delay(
-                        user_email=order.user.email, first_name=order.user.username, order_id=order.order_number, status='cancelled', message='Your order has been cancelled.'
-                    )
-                except Exception as e:
-                    pass
 
-            return Response(OrderSerializer(order).data)
-        return Response({'error': 'Invalid status'}, status=status.HTTP_400_BAD_REQUEST)
+        order = Order.objects.filter(
+            order_number=order_number, items__seller=request.user.seller_profile,
+        ).distinct().first()
+        if not order:
+            return Response({'error': 'Not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        new_status = request.data.get('status')
+        if new_status == 'cancelled':
+            order = cancel_order(
+                order.pk, performed_by=request.user, log_reason='manual_adjustment',
+                allowed_statuses=(*CANCELLABLE_STATUSES, 'packed'),
+            )
+            if order is None:
+                return self._bad('This order can no longer be cancelled.')
+        elif new_status not in self.FLOW:
+            return self._bad('Invalid status')
+        else:
+            if order.order_status not in self.FLOW:
+                return self._bad(f'This order is {order.get_order_status_display().lower()} and cannot be updated.')
+            if self.FLOW.index(new_status) <= self.FLOW.index(order.order_status):
+                return self._bad('An order can only move forward.')
+
+            is_cod = order.payment_method == 'cod'
+            if order.payment_status != 'completed' and not is_cod:
+                return self._bad('The buyer has not paid for this order yet.')
+
+            order.order_status = new_status
+            order.save(update_fields=['order_status', 'updated_at'])
+            # Cash is collected on delivery (or earlier, if the seller confirms it).
+            if is_cod and new_status in ('payment_confirmed', 'delivered'):
+                order = mark_order_paid(order.pk)
+
+        message = self.MESSAGES.get(new_status)
+        if message:
+            label = new_status.replace('_', ' ')
+            _notify(
+                order.user, f'order_{new_status}', f"Order #{order.order_number} {label.title()}",
+                message, order=order,
+            )
+            dispatch_order_status_email(
+                user_email=order.user.email,
+                first_name=order.user.first_name or order.user.username,
+                order_id=order.order_number,
+                status=label,
+                message=message,
+            )
+        return Response(OrderSerializer(order).data)
 
 
 # ─── Shipment ─────────────────────────────────────────────────────────────────
@@ -680,29 +592,38 @@ class ShipmentUpdateView(APIView):
         if not (is_admin or is_seller_owner):
             return Response({'error': 'Permission denied.'}, status=status.HTTP_403_FORBIDDEN)
 
-        shipment, _ = Shipment.objects.get_or_create(
-            order=order,
-            defaults={
-                'tracking_number': request.data.get('tracking_number', ''),
-                'carrier': request.data.get('carrier', 'other'),
-            }
-        )
-        serializer = ShipmentSerializer(shipment, data=request.data, partial=True)
+        if order.order_status in CLOSED_STATUSES:
+            return Response(
+                {'error': f'This order is {order.get_order_status_display().lower()}.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        is_cod = order.payment_method == 'cod'
+        if (request.data.get('status') in ('in_transit', 'out_for_delivery', 'delivered')
+                and order.payment_status != 'completed' and not is_cod):
+            return Response(
+                {'error': 'The buyer has not paid for this order yet.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # tracking_number is required (and unique) when the shipment is first created.
+        shipment = Shipment.objects.filter(order=order).first()
+        serializer = ShipmentSerializer(shipment, data=request.data, partial=shipment is not None)
         if serializer.is_valid():
-            shipment = serializer.save()
-            
+            shipment = serializer.save(order=order)
+
             if shipment.status == 'delivered' and order.order_status != 'delivered':
-                if order.payment_status != 'completed':
-                    return Response({'error': 'Cannot mark shipment as delivered for unpaid orders.'}, status=status.HTTP_400_BAD_REQUEST)
                 order.order_status = 'delivered'
                 order.save(update_fields=['order_status', 'updated_at'])
+                if is_cod:
+                    mark_order_paid(order.pk)
                 _notify(
                     order.user, 'order_delivered',
                     f"Order #{order.order_number} Delivered!",
                     "Your order has been delivered. Enjoy your ride!",
                     order=order,
                 )
-            elif shipment.status == 'in_transit' and order.order_status == 'payment_confirmed':
+            elif shipment.status == 'in_transit' and order.order_status in CANCELLABLE_STATUSES + ('packed',):
                 order.order_status = 'shipped'
                 order.save(update_fields=['order_status', 'updated_at'])
                 _notify(
@@ -751,47 +672,22 @@ class NotificationMarkAllReadView(APIView):
 
 class MarkOrderPaidView(APIView):
     """
-    Public endpoint for the demo QR scanner to mark an order as PAID.
-    Simulates external webhook/payment gateway callback.
-    authentication_classes = [] bypasses CSRF — SessionAuthentication enforces CSRF for
-    authenticated sessions, so we remove it here for this public webhook-style endpoint.
+    POST /api/orders/<order_number>/mark-paid/ — simulated payment for demos.
+
+    Disabled unless DEMO_PAYMENTS is on, which is impossible once Razorpay keys are set.
+    Only the buyer can use it, and only for their own order.
     """
-    authentication_classes = []  # Bypass CSRF — no session auth for this public endpoint
-    permission_classes = [AllowAny]
+    permission_classes = [IsAuthenticated]
 
     def post(self, request, order_number):
-        order = get_object_or_404(Order, order_number=order_number)
-        
-        if order.payment_status != 'completed':
-            order.payment_status = 'completed'
-            if order.order_status == 'pending':
-                order.order_status = 'payment_confirmed'
-            order.save(update_fields=['payment_status', 'order_status', 'updated_at'])
-            
-            # Update total sales and revenue for seller
-            seller_totals = {}
-            seller_quantities = {}
-            for item in order.items.select_related('seller').all():
-                if item.seller:
-                    seller_totals[item.seller.pk] = seller_totals.get(item.seller.pk, 0) + item.subtotal
-                    seller_quantities[item.seller.pk] = seller_quantities.get(item.seller.pk, 0) + item.quantity
-            
-            for seller_pk in seller_totals.keys():
-                SellerModel.objects.filter(pk=seller_pk).update(
-                    total_sales=F('total_sales') + seller_totals[seller_pk],
-                    products_sold=F('products_sold') + seller_quantities[seller_pk]
-                )
-
-            _notify(
-                order.user, 'payment_success',
-                f"Payment Successful!",
-                f"Payment for Order #{order.order_number} has been received.",
-                order=order,
-            )
-            
+        if not settings.DEMO_PAYMENTS:
+            return Response({'error': 'Demo payments are disabled.'}, status=status.HTTP_403_FORBIDDEN)
+        order = get_object_or_404(Order, order_number=order_number, user=request.user)
+        if order.payment_method == 'cod' or order.order_status in CLOSED_STATUSES:
+            return Response({'error': 'This order cannot be paid online.'}, status=status.HTTP_400_BAD_REQUEST)
+        mark_order_paid(order.pk)
         return Response({'message': 'Order marked as paid successfully'})
 
-from django.http import HttpResponse
 
 class OrderInvoiceView(APIView):
     """GET /api/orders/<order_number>/invoice/ — Generate PDF Invoice."""
@@ -807,6 +703,7 @@ class OrderInvoiceView(APIView):
             from reportlab.lib import colors
             from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
             from reportlab.lib.styles import getSampleStyleSheet
+            from xml.sax.saxutils import escape
         except ImportError:
             return Response({'error': 'PDF generation library not installed.'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
@@ -826,18 +723,18 @@ class OrderInvoiceView(APIView):
         elements.append(Paragraph(f"<b>Expected Delivery:</b> {order.expected_delivery.strftime('%Y-%m-%d') if order.expected_delivery else 'TBA'}", styles['Normal']))
         elements.append(Spacer(1, 12))
         
-        buyer_info = f"<b>Buyer:</b><br/>Name: {order.shipping_name}<br/>Phone: {order.shipping_phone}<br/>Address: {order.shipping_address_line1}, {order.shipping_city}, {order.shipping_state} {order.shipping_pincode}"
+        buyer_info = f"<b>Buyer:</b><br/>Name: {escape(order.shipping_name)}<br/>Phone: {escape(order.shipping_phone)}<br/>Address: {escape(order.shipping_address_line1)}, {escape(order.shipping_city)}, {escape(order.shipping_state)} {escape(order.shipping_pincode)}"
         elements.append(Paragraph(buyer_info, styles['Normal']))
         elements.append(Spacer(1, 12))
         
         sellers = list({item.seller.store_name for item in order.items.all() if item.seller})
-        seller_info = f"<b>Seller(s):</b> {', '.join(sellers)}"
+        seller_info = f"<b>Seller(s):</b> {escape(', '.join(sellers))}"
         elements.append(Paragraph(seller_info, styles['Normal']))
         elements.append(Spacer(1, 12))
         
         data = [['Item', 'Qty', 'Unit Price', 'Subtotal']]
         for item in order.items.all():
-            data.append([item.product_name, str(item.quantity), f"INR {item.unit_price}", f"INR {item.subtotal}"])
+            data.append([Paragraph(escape(item.product_name), styles['Normal']), str(item.quantity), f"INR {item.unit_price}", f"INR {item.subtotal}"])
             
         data.append(['', '', 'Subtotal', f"INR {order.subtotal}"])
         data.append(['', '', 'Shipping', "INR 0.00"])

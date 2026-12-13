@@ -1,0 +1,32 @@
+# Render Blueprint for the backend. See DEPLOYMENT.md for where each value comes from.
+services:
+  - type: web
+    name: stratos-garage-api
+    runtime: docker
+    plan: free
+    rootDir: backend
+    healthCheckPath: /api/health/
+    envVars:
+      - key: DJANGO_ENV
+        value: production
+      - key: SECRET_KEY
+        generateValue: true
+      - key: SEED_DEMO_PRODUCTS
+        value: "True"
+      - key: DATABASE_URL
+        sync: false
+      - key: FRONTEND_URL
+        sync: false
+      - key: CLOUDINARY_URL
+        sync: false
+      - key: BREVO_API_KEY
+        sync: false
+      - key: DEFAULT_FROM_EMAIL
+        sync: false
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      # Optional, add these in the dashboard when you need them:
+      # RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, RAZORPAY_WEBHOOK_SECRET,
+      # DEMO_PAYMENTS, CONTACT_EMAIL, ALLOWED_HOSTS

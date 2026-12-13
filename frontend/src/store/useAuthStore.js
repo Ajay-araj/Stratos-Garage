@@ -8,7 +8,7 @@ const useAuthStore = create(
       token: null,
       refreshToken: null,
       setAuth: (user, token, refreshToken) => set({ user, token, refreshToken }),
-      setToken: (token) => set({ token }),
+      setTokens: (token, refreshToken) => set({ token, refreshToken }),
       setUser: (user) => set({ user }),
       logout: () => set({ user: null, token: null, refreshToken: null }),
     }),

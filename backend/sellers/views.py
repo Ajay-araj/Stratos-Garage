@@ -9,7 +9,7 @@ from django.db.models import Sum, Count, Q, F, ExpressionWrapper, DecimalField
 
 from .models import Seller
 from .serializers import SellerSerializer, SellerRegisterSerializer, SellerBankSerializer, SellerPublicSerializer
-from Stratosgarage.permissions import IsSeller, IsVerifiedSeller, IsAdminUser, IsVerifiedSellerOrBuyer
+from Stratosgarage.permissions import IsSeller, IsVerifiedSeller, IsAdminUser, IsSellerWithVerifiedEmail
 from orders.models import Order, OrderItem
 from inventory.models import Inventory, InventoryLog
 
@@ -108,6 +108,7 @@ class SellerDashboardView(APIView):
             'verification_status': seller.verification_status,
             'total_products': product_stats['total'],
             'active_products': product_stats['active'],
+            'total_orders': OrderItem.objects.filter(seller=seller).values('order').distinct().count(),
             'pending_orders': pending_orders,
             'total_revenue': str(total_revenue),
             'products_sold': products_sold,
@@ -115,7 +116,7 @@ class SellerDashboardView(APIView):
 
 class SellerDashboardProductsView(APIView):
     """GET /api/sellers/dashboard/products/ — Get recent products."""
-    permission_classes = [IsAuthenticated, IsVerifiedSellerOrBuyer]
+    permission_classes = [IsAuthenticated, IsSellerWithVerifiedEmail]
 
     def get(self, request):
         try:
@@ -123,7 +124,7 @@ class SellerDashboardProductsView(APIView):
         except Exception:
             return Response([])
         
-        products = seller.products.prefetch_related('variants__inventory', 'category', 'images').order_by('-created_at')[:10]
+        products = seller.products.prefetch_related('variants__inventory', 'category', 'images').order_by('-created_at')
         data = [
             {
                 "id": p.id,
@@ -135,7 +136,7 @@ class SellerDashboardProductsView(APIView):
                 "variant_id": p.variants.first().id if p.variants.exists() else None,
                 "seller": p.seller.store_name,
                 "created_at": p.created_at.strftime('%Y-%m-%d'),
-                "image": p.primary_image or None,
+                "image": request.build_absolute_uri(p.primary_image) if p.primary_image else None,
                 "is_active": p.is_active
             }
             for p in products

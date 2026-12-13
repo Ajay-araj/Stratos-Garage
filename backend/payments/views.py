@@ -5,7 +5,7 @@ import logging
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import F
+from django.db.models import Sum
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
@@ -21,7 +21,8 @@ from .serializers import (
     PaymentSerializer, PaymentInitiateSerializer,
     PaymentVerifySerializer, SellerPayoutSerializer, RefundSerializer,
 )
-from orders.models import Order, OrderItem, Notification
+from orders.models import Order, Notification
+from orders.services import CLOSED_STATUSES, mark_order_paid
 from sellers.models import Seller
 from Stratosgarage.permissions import IsVerifiedSeller, IsAdminUser
 
@@ -33,26 +34,16 @@ def _get_razorpay_client():
     return razorpay.Client(auth=(settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_SECRET))
 
 
-def _create_payouts(payment, order):
-    """Create SellerPayout records for each order item (idempotent)."""
-    for item in order.items.select_related('variant__product__seller', 'seller'):
-        seller = item.seller or (item.variant.product.seller if item.variant else None)
-        if not seller:
-            continue
-        gross = item.subtotal
-        commission = round(gross * seller.commission_rate / 100, 2)
-        net = round(gross - commission, 2)
-        SellerPayout.objects.get_or_create(
-            payment=payment,
-            order_item=item,
-            defaults={
-                'seller': seller,
-                'gross_amount': gross,
-                'platform_commission': commission,
-                'seller_amount': net,
-                'payout_status': 'pending',
-            },
-        )
+class PaymentConfigView(APIView):
+    """GET /api/payments/config/ — which online payment options the checkout should offer."""
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        return Response({
+            'razorpay_enabled': settings.RAZORPAY_ENABLED,
+            'demo_payments': settings.DEMO_PAYMENTS,
+            'cod_enabled': True,
+        })
 
 
 class PaymentInitiateView(APIView):
@@ -67,6 +58,9 @@ class PaymentInitiateView(APIView):
 
         if order.payment_status == 'completed':
             return Response({'error': 'Order is already paid.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        if order.order_status in CLOSED_STATUSES:
+            return Response({'error': 'This order can no longer be paid.'}, status=status.HTTP_400_BAD_REQUEST)
 
         gateway = serializer.validated_data['payment_gateway']
 
@@ -89,15 +83,18 @@ class PaymentInitiateView(APIView):
                         amount=order.total_price,
                         currency='INR',
                         status='pending',
+                        payment_method='cod',
                     )
                 else:
+                    payment.payment_gateway = 'cod'
+                    payment.payment_method = 'cod'
                     payment.status = 'pending'
-                    payment.save(update_fields=['status'])
+                    payment.save(update_fields=['payment_gateway', 'payment_method', 'status'])
 
+                # Payouts are created when the cash is collected, see mark_order_paid().
+                order.payment_method = 'cod'
                 order.payment_status = 'pending'
-                order.order_status = 'confirmed'
-                order.save(update_fields=['payment_status', 'order_status', 'updated_at'])
-                _create_payouts(payment, order)
+                order.save(update_fields=['payment_method', 'payment_status', 'updated_at'])
 
             Notification.objects.create(
                 user=request.user,
@@ -126,11 +123,14 @@ class PaymentInitiateView(APIView):
                 )
 
             # If payment already exists and has a valid gateway_order_id, reuse it
-            if payment and payment.gateway_order_id and payment.gateway_order_id.startswith('order_'):
+            if (payment and payment.payment_gateway == 'razorpay'
+                    and payment.gateway_order_id.startswith('order_')
+                    and payment.amount == order.total_price):
                 return Response({
                     'payment_id': payment.id,
                     'gateway_order_id': payment.gateway_order_id,
                     'amount': str(payment.amount),
+                    'amount_paise': int(payment.amount * 100),
                     'currency': payment.currency,
                     'payment_gateway': 'razorpay',
                     'razorpay_key_id': settings.RAZORPAY_KEY_ID,
@@ -145,6 +145,7 @@ class PaymentInitiateView(APIView):
                     'amount': amount_paise,
                     'currency': 'INR',
                     'receipt': order.order_number,
+                    'payment_capture': 1,
                     'notes': {
                         'order_number': order.order_number,
                         'user_id': str(request.user.id),
@@ -175,6 +176,10 @@ class PaymentInitiateView(APIView):
                     payment.amount = order.total_price
                     payment.status = 'initiated'
                     payment.save(update_fields=['payment_gateway', 'gateway_order_id', 'amount', 'status'])
+
+                if order.payment_method != 'razorpay':
+                    order.payment_method = 'razorpay'
+                    order.save(update_fields=['payment_method', 'updated_at'])
 
             logger.info(f"Razorpay order created: {gateway_order_id} for order {order.order_number}")
             return Response({
@@ -210,53 +215,42 @@ class PaymentVerifyView(APIView):
             return Response({'message': 'Payment already verified.', 'payment': PaymentSerializer(payment).data})
 
         # ── Razorpay HMAC signature verification ──────────────────────────────
-        if payment.payment_gateway == 'razorpay':
-            key_secret = settings.RAZORPAY_KEY_SECRET
-            gateway_payment_id = serializer.validated_data.get('gateway_payment_id', '')
-            gateway_signature = serializer.validated_data.get('gateway_signature', '')
+        # Cash orders have nothing to verify; accepting them here let buyers mark them paid.
+        if payment.payment_gateway != 'razorpay':
+            return Response({'error': 'This payment cannot be verified online.'}, status=status.HTTP_400_BAD_REQUEST)
 
-            if not key_secret:
-                logger.error("RAZORPAY_KEY_SECRET not set — cannot verify signature.")
-                return Response({'error': 'Gateway misconfiguration.'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        key_secret = settings.RAZORPAY_KEY_SECRET
+        gateway_payment_id = serializer.validated_data.get('gateway_payment_id', '')
+        gateway_signature = serializer.validated_data.get('gateway_signature', '')
 
-            if not gateway_payment_id or not gateway_signature:
-                return Response({'error': 'gateway_payment_id and gateway_signature are required for Razorpay.'}, status=status.HTTP_400_BAD_REQUEST)
+        if not key_secret:
+            logger.error("RAZORPAY_KEY_SECRET not set — cannot verify signature.")
+            return Response({'error': 'Gateway misconfiguration.'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
-            msg = f"{payment.gateway_order_id}|{gateway_payment_id}"
-            generated = hmac.new(
-                key_secret.encode('utf-8'),
-                msg.encode('utf-8'),
-                hashlib.sha256,
-            ).hexdigest()
+        if not gateway_payment_id or not gateway_signature:
+            return Response({'error': 'gateway_payment_id and gateway_signature are required for Razorpay.'}, status=status.HTTP_400_BAD_REQUEST)
 
-            if not hmac.compare_digest(generated, gateway_signature):
-                payment.status = 'failed'
-                payment.failure_reason = 'Signature verification failed.'
-                payment.save(update_fields=['status', 'failure_reason'])
-                logger.warning(f"Razorpay signature mismatch for payment {payment.id}")
-                return Response({'error': 'Signature verification failed.'}, status=status.HTTP_400_BAD_REQUEST)
+        msg = f"{payment.gateway_order_id}|{gateway_payment_id}"
+        generated = hmac.new(
+            key_secret.encode('utf-8'),
+            msg.encode('utf-8'),
+            hashlib.sha256,
+        ).hexdigest()
 
-        with transaction.atomic():
-            payment.gateway_payment_id = serializer.validated_data.get('gateway_payment_id', '')
-            payment.gateway_signature = serializer.validated_data.get('gateway_signature', '')
-            payment.status = 'completed'
-            payment.completed_at = timezone.now()
-            payment.save()
+        if not hmac.compare_digest(generated.encode(), gateway_signature.encode()):
+            payment.status = 'failed'
+            payment.failure_reason = 'Signature verification failed.'
+            payment.save(update_fields=['status', 'failure_reason'])
+            logger.warning(f"Razorpay signature mismatch for payment {payment.id}")
+            return Response({'error': 'Signature verification failed.'}, status=status.HTTP_400_BAD_REQUEST)
 
-            order = payment.order
-            order.payment_status = 'completed'
-            order.order_status = 'confirmed'
-            order.save(update_fields=['payment_status', 'order_status', 'updated_at'])
-            _create_payouts(payment, order)
-
-        Notification.objects.create(
-            user=request.user,
-            notification_type='payment_success',
-            title=f"Payment Confirmed — Order #{order.order_number}",
-            message=f"₹{payment.amount} payment received successfully.",
-            related_order=order,
+        mark_order_paid(
+            payment.order_id,
+            gateway_payment_id=gateway_payment_id,
+            gateway_signature=gateway_signature,
         )
-        logger.info(f"Payment verified: {payment.id} for order {order.order_number}")
+        payment.refresh_from_db()
+        logger.info(f"Payment verified: {payment.id}")
         return Response({'message': 'Payment verified.', 'payment': PaymentSerializer(payment).data})
 
 
@@ -264,22 +258,21 @@ class PaymentVerifyView(APIView):
 class RazorpayWebhookView(APIView):
     """POST /api/payments/webhook/razorpay/ — Server-side async event handler."""
     permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = []
 
     def post(self, request):
-        webhook_secret = settings.RAZORPAY_WEBHOOK_SECRET if hasattr(settings, 'RAZORPAY_WEBHOOK_SECRET') else ''
+        webhook_secret = settings.RAZORPAY_WEBHOOK_SECRET
+        if not webhook_secret:
+            # Without the secret anyone could post a fake "payment.captured" event.
+            logger.error('RAZORPAY_WEBHOOK_SECRET is not set; webhook ignored.')
+            return Response({'error': 'Webhook not configured.'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
-        # Verify webhook signature if secret is configured
-        if webhook_secret:
-            signature = request.headers.get('X-Razorpay-Signature', '')
-            body = request.body
-            generated = hmac.new(
-                webhook_secret.encode('utf-8'),
-                body,
-                hashlib.sha256,
-            ).hexdigest()
-            if not hmac.compare_digest(generated, signature):
-                logger.warning("Razorpay webhook signature verification failed.")
-                return Response({'error': 'Invalid signature.'}, status=status.HTTP_400_BAD_REQUEST)
+        signature = request.headers.get('X-Razorpay-Signature', '')
+        generated = hmac.new(webhook_secret.encode('utf-8'), request.body, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(generated.encode(), signature.encode()):
+            logger.warning("Razorpay webhook signature verification failed.")
+            return Response({'error': 'Invalid signature.'}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
             payload = json.loads(request.body)
@@ -293,7 +286,6 @@ class RazorpayWebhookView(APIView):
             payment_entity = payload.get('payload', {}).get('payment', {}).get('entity', {})
             rz_order_id = payment_entity.get('order_id', '')
             rz_payment_id = payment_entity.get('id', '')
-            rz_signature = ''  # Not provided in webhook payload; trust server-side event
 
             try:
                 payment = Payment.objects.select_related('order').get(gateway_order_id=rz_order_id)
@@ -301,19 +293,8 @@ class RazorpayWebhookView(APIView):
                 logger.error(f"Webhook: payment not found for gateway_order_id={rz_order_id}")
                 return Response({'status': 'ok'})  # ACK to Razorpay regardless
 
-            if payment.status != 'completed':
-                with transaction.atomic():
-                    payment.gateway_payment_id = rz_payment_id
-                    payment.status = 'completed'
-                    payment.completed_at = timezone.now()
-                    payment.save(update_fields=['gateway_payment_id', 'status', 'completed_at'])
-
-                    order = payment.order
-                    order.payment_status = 'completed'
-                    order.order_status = 'confirmed'
-                    order.save(update_fields=['payment_status', 'order_status', 'updated_at'])
-                    _create_payouts(payment, order)
-                logger.info(f"Webhook payment.captured processed: order={order.order_number}")
+            mark_order_paid(payment.order_id, gateway_payment_id=rz_payment_id)
+            logger.info(f"Webhook payment.captured processed: payment={payment.id}")
 
         elif event == 'payment.failed':
             payment_entity = payload.get('payload', {}).get('payment', {}).get('entity', {})
@@ -381,6 +362,13 @@ class RefundCreateView(APIView):
         amount = serializer.validated_data['amount']
         reason = serializer.validated_data.get('reason', '')
 
+        already_refunded = payment.refunds.exclude(status='failed').aggregate(total=Sum('amount'))['total'] or 0
+        if already_refunded + amount > payment.amount:
+            return Response(
+                {'error': f'Only ₹{payment.amount - already_refunded} of this payment is left to refund.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         gateway_refund_id = ''
         if payment.payment_gateway == 'razorpay' and payment.gateway_payment_id:
             if not settings.RAZORPAY_KEY_ID or not settings.RAZORPAY_KEY_SECRET:
@@ -420,7 +408,7 @@ class PayoutProcessView(APIView):
         if payout.payout_status == 'completed':
             return Response({'error': 'Payout already completed.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        payout_reference = request.data.get('payout_reference', '').strip()
+        payout_reference = str(request.data.get('payout_reference') or '').strip()
         if not payout_reference:
             return Response({'error': 'payout_reference is required.'}, status=status.HTTP_400_BAD_REQUEST)
 

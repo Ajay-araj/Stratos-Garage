@@ -1,15 +1,34 @@
 import importlib
+import os
 import runpy
+import subprocess
+import sys
 from pathlib import Path
 
+DB = 'postgres://u:p@localhost:5432/x'
 
-def test_settings_package_selects_production_when_requested(monkeypatch):
-    monkeypatch.setenv('DJANGO_ENV', 'production')
-    import Stratosgarage.settings as settings_module
-    importlib.reload(settings_module)
 
-    assert settings_module.DEBUG is False
-    assert hasattr(settings_module, 'SECURE_SSL_REDIRECT')
+def _load_production_settings(**env):
+    """Import the settings in a clean process, the way gunicorn does."""
+    result = subprocess.run(
+        [sys.executable, '-c',
+         'import Stratosgarage.settings as s; print(s.DEBUG, s.SECURE_SSL_REDIRECT, s.ALLOWED_HOSTS)'],
+        cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True,
+        env={**os.environ, 'DJANGO_ENV': 'production', 'ALLOWED_HOSTS': '', 'SECURE_SSL_REDIRECT': 'True', **env},
+    )
+    return result.returncode, result.stdout + result.stderr
+
+
+def test_settings_package_selects_production_when_requested():
+    code, out = _load_production_settings(SECRET_KEY='x' * 60, DATABASE_URL=DB, RENDER_EXTERNAL_HOSTNAME='demo.onrender.com')
+    assert code == 0, out
+    assert "False True ['api.stratosgarage.com', 'demo.onrender.com']" in out
+
+
+def test_production_refuses_a_missing_secret_key():
+    code, out = _load_production_settings(SECRET_KEY='', DATABASE_URL=DB)
+    assert code != 0
+    assert 'SECRET_KEY is missing' in out
 
 
 def test_settings_package_selects_development_by_default(monkeypatch):

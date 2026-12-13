@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 
 class HealthCheckView(APIView):
     permission_classes = [AllowAny]
+    throttle_classes = []  # probes run constantly and must never get a 429
     authentication_classes = []  # Skip JWT — health check must not require auth
 
     def get(self, request):
@@ -34,7 +35,7 @@ class HealthCheckView(APIView):
                 'latency_ms': round((time.monotonic() - t0) * 1000, 2),
             }
         except OperationalError as exc:
-            checks['database'] = {'status': 'error', 'detail': str(exc)}
+            checks['database'] = {'status': 'error', 'detail': 'unreachable'}
             overall_ok = False
             logger.error(f"Health check — DB unreachable: {exc}")
 

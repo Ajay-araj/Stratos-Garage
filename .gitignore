@@ -11,3 +11,6 @@ logs/
 *.log
 media cache/
 .pytest_cache/
+.env.*
+!.env.example
+staticfiles/

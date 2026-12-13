@@ -5,7 +5,7 @@ Import in Stratosgarage/__init__.py so Celery auto-discovers tasks.
 import os
 from celery import Celery
 
-os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'Stratosgarage.settings.development')
+os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'Stratosgarage.settings')
 
 app = Celery('Stratosgarage')
 

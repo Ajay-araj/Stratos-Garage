@@ -2,6 +2,7 @@ from django.urls import path
 from . import views
 
 urlpatterns = [
+    path('config/', views.PaymentConfigView.as_view(), name='payment-config'),
     path('initiate/', views.PaymentInitiateView.as_view(), name='payment-initiate'),
     path('verify/', views.PaymentVerifyView.as_view(), name='payment-verify'),
     path('webhook/razorpay/', views.RazorpayWebhookView.as_view(), name='payment-webhook-razorpay'),

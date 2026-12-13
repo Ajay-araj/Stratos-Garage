@@ -1,8 +1,11 @@
 """
 Cart, checkout, order lifecycle, shipment, and notification tests.
 """
+from datetime import timedelta
+
 import pytest
 from decimal import Decimal
+from django.utils import timezone
 from rest_framework import status
 
 
@@ -254,11 +257,108 @@ class TestPlaceOrder:
         coupon.refresh_from_db()
         assert coupon.times_used == 1
 
-    def test_seller_total_sales_incremented(self, buyer_client, cart_with_item, seller_profile):
-        from sellers.models import Seller
-        buyer_client.post(self.url, self._shipping())
+    def test_seller_totals_only_count_paid_orders(self, buyer_client, cart_with_item, seller_profile):
+        from orders.models import Order
+        from orders.services import mark_order_paid
+        number = buyer_client.post(self.url, self._shipping()).data['order']['order_number']
         seller_profile.refresh_from_db()
-        assert seller_profile.total_sales >= 2  # ordered 2 units
+        assert seller_profile.total_sales == 0
+
+        order = Order.objects.get(order_number=number)
+        mark_order_paid(order.pk)
+        mark_order_paid(order.pk)  # a second call (verify + webhook) must not count twice
+        seller_profile.refresh_from_db()
+        assert seller_profile.total_sales == order.subtotal
+        assert seller_profile.products_sold == 2
+
+    def test_place_cod_order(self, buyer_client, cart_with_item, buyer, mailoutbox):
+        from payments.models import Payment
+        resp = buyer_client.post(self.url, self._shipping(payment_method='cod'))
+        assert resp.status_code == status.HTTP_201_CREATED
+        assert resp.data['order']['payment_method'] == 'cod'
+        assert resp.data['order']['payment_status'] == 'pending'
+        assert Payment.objects.get().payment_gateway == 'cod'
+        assert buyer.email in [m.to[0] for m in mailoutbox]
+
+    def test_invalid_payment_method(self, buyer_client, cart_with_item):
+        resp = buyer_client.post(self.url, self._shipping(payment_method='barter'))
+        assert resp.status_code == status.HTTP_400_BAD_REQUEST
+
+    def test_last_units_reserved_by_buyer_can_be_ordered(self, buyer_client, cart_with_item, inventory):
+        """The buyer's own cart reservation must not count against them."""
+        type(inventory).objects.filter(pk=inventory.pk).update(quantity_available=2)
+        resp = buyer_client.post(self.url, self._shipping())
+        assert resp.status_code == status.HTTP_201_CREATED
+        inventory.refresh_from_db()
+        assert (inventory.quantity_available, inventory.quantity_reserved) == (0, 0)
+
+    def test_expired_reservation_of_other_buyer_is_released(
+        self, buyer2_client, buyer2, cart_with_item, variant, inventory,
+    ):
+        from inventory.models import StockReservation
+        type(inventory).objects.filter(pk=inventory.pk).update(quantity_available=2)
+        StockReservation.objects.update(expires_at=timezone.now() - timedelta(minutes=1))
+        resp = buyer2_client.post('/api/orders/cart/add/', {'variant_id': variant.pk, 'quantity': 2})
+        assert resp.status_code in (status.HTTP_200_OK, status.HTTP_201_CREATED)
+
+
+# ─── Marking orders as paid ───────────────────────────────────────────────────
+
+@pytest.mark.django_db
+class TestMarkPaid:
+    def _url(self, order):
+        return f'/api/orders/{order.order_number}/mark-paid/'
+
+    def test_disabled_by_default(self, buyer_client, placed_order):
+        assert buyer_client.post(self._url(placed_order)).status_code == status.HTTP_403_FORBIDDEN
+        placed_order.refresh_from_db()
+        assert placed_order.payment_status == 'pending'
+
+    def test_anonymous_blocked(self, api_client, placed_order, settings):
+        settings.DEMO_PAYMENTS = True
+        assert api_client.post(self._url(placed_order)).status_code == status.HTTP_401_UNAUTHORIZED
+
+    def test_other_buyer_blocked(self, buyer2_client, placed_order, settings):
+        settings.DEMO_PAYMENTS = True
+        assert buyer2_client.post(self._url(placed_order)).status_code == status.HTTP_404_NOT_FOUND
+
+    def test_demo_mode(self, buyer_client, placed_order, settings):
+        settings.DEMO_PAYMENTS = True
+        assert buyer_client.post(self._url(placed_order)).status_code == status.HTTP_200_OK
+        placed_order.refresh_from_db()
+        assert placed_order.payment_status == 'completed'
+
+
+# ─── Seller status updates ────────────────────────────────────────────────────
+
+@pytest.mark.django_db
+class TestSellerStatus:
+    def _patch(self, client, order, new_status):
+        return client.patch(f'/api/orders/seller/orders/{order.order_number}/status/', {'status': new_status})
+
+    def test_unpaid_online_order_cannot_ship(self, seller_client, placed_order):
+        assert self._patch(seller_client, placed_order, 'shipped').status_code == status.HTTP_400_BAD_REQUEST
+
+    def test_cod_is_paid_on_delivery(self, seller_client, placed_order):
+        placed_order.payment_method = 'cod'
+        placed_order.save()
+        assert self._patch(seller_client, placed_order, 'shipped').status_code == status.HTTP_200_OK
+        placed_order.refresh_from_db()
+        assert placed_order.payment_status == 'pending'
+        resp = self._patch(seller_client, placed_order, 'delivered')
+        assert (resp.data['order_status'], resp.data['payment_status']) == ('delivered', 'completed')
+
+    def test_cannot_move_backwards(self, seller_client, delivered_order):
+        assert self._patch(seller_client, delivered_order, 'packed').status_code == status.HTTP_400_BAD_REQUEST
+
+    def test_seller_cancel_restocks_once(self, seller_client, placed_order, inventory):
+        assert self._patch(seller_client, placed_order, 'cancelled').status_code == status.HTTP_200_OK
+        assert self._patch(seller_client, placed_order, 'cancelled').status_code == status.HTTP_400_BAD_REQUEST
+        inventory.refresh_from_db()
+        assert inventory.quantity_available == 50
+
+    def test_rival_seller_blocked(self, seller2_client, placed_order):
+        assert self._patch(seller2_client, placed_order, 'packed').status_code == status.HTTP_404_NOT_FOUND
 
 
 # ─── Order Management ─────────────────────────────────────────────────────────
@@ -292,7 +392,7 @@ class TestOrderManagement:
         assert resp.data['order']['order_status'] == 'cancelled'
 
     def test_cancel_confirmed_order(self, buyer_client, placed_order):
-        placed_order.order_status = 'confirmed'
+        placed_order.order_status = 'payment_confirmed'
         placed_order.save()
         resp = buyer_client.post(f'/api/orders/{placed_order.order_number}/cancel/')
         assert resp.status_code == status.HTTP_200_OK
@@ -383,7 +483,8 @@ class TestShipment:
         assert resp.data['tracking_number'] == 'TRACK123456'
 
     def test_shipment_in_transit_updates_order_status(self, seller_client, placed_order):
-        placed_order.order_status = 'confirmed'
+        placed_order.order_status = 'payment_confirmed'
+        placed_order.payment_status = 'completed'
         placed_order.save()
         seller_client.patch(self._shipment_url(placed_order.order_number), {
             'tracking_number': 'TRACK789', 'carrier': 'bluedart', 'status': 'in_transit',
@@ -392,6 +493,8 @@ class TestShipment:
         assert placed_order.order_status == 'shipped'
 
     def test_shipment_delivered_updates_order_status(self, seller_client, placed_order):
+        placed_order.payment_method = 'cod'
+        placed_order.save()
         # Create shipment first
         seller_client.patch(self._shipment_url(placed_order.order_number), {
             'tracking_number': 'TRACK000', 'carrier': 'ekart', 'status': 'booked',
@@ -402,6 +505,12 @@ class TestShipment:
         assert resp.status_code == status.HTTP_200_OK
         placed_order.refresh_from_db()
         assert placed_order.order_status == 'delivered'
+
+    def test_unpaid_online_order_cannot_be_dispatched(self, seller_client, placed_order):
+        resp = seller_client.patch(self._shipment_url(placed_order.order_number), {
+            'tracking_number': 'TRACK1', 'carrier': 'dtdc', 'status': 'in_transit',
+        })
+        assert resp.status_code == status.HTTP_400_BAD_REQUEST
 
     def test_admin_can_update_shipment(self, admin_client, placed_order):
         resp = admin_client.patch(self._shipment_url(placed_order.order_number), {

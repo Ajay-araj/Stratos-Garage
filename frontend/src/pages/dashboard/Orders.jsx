@@ -1,11 +1,15 @@
 import React, { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import api from '../../services/api';
 import { formatINR } from '../../utils/currency';
+import useAuthStore from '../../store/useAuthStore';
+import { getPaymentConfig, payWithRazorpay } from '../../services/payments';
+import { getErrorMessage } from '../../utils/errors';
+import PaymentModal from '../../components/payment/PaymentModal';
 import GlassCard from '../../components/ui/GlassCard';
 import Button from '../../components/ui/Button';
-import { Package, Truck, CheckCircle, ChevronRight, XCircle, RotateCcw, X, FileText } from 'lucide-react';
+import { Package, Truck, CheckCircle, XCircle, CreditCard, X, FileText } from 'lucide-react';
 
 export default function Orders() {
   const queryClient = useQueryClient();
@@ -15,6 +19,12 @@ export default function Orders() {
   });
 
   const navigate = useNavigate();
+  const location = useLocation();
+  const user = useAuthStore((state) => state.user);
+  const [notice, setNotice] = useState(location.state?.message || '');
+  const [demoOrder, setDemoOrder] = useState(null);
+  const [payingId, setPayingId] = useState(null);
+  const { data: config } = useQuery({ queryKey: ['paymentConfig'], queryFn: getPaymentConfig });
 
   const getStatusIcon = (status) => {
     switch (status) {
@@ -47,31 +57,62 @@ export default function Orders() {
   const cancelMutation = useMutation({
     mutationFn: (orderNumber) => api.post(`orders/${orderNumber}/cancel/`),
     onSuccess: () => {
-      queryClient.invalidateQueries(['orders']);
+      queryClient.invalidateQueries({ queryKey: ['orders'] });
       alert('Order cancelled successfully.');
     },
     onError: (err) => {
-      alert(err.response?.data?.error || 'Failed to cancel order.');
+      alert(getErrorMessage(err, 'Failed to cancel order.'));
     }
   });
 
-  const handleReorder = (order) => {
-    // Add all items back to cart
-    // Since add-to-cart takes variant_id and quantity, we would need to map it
-    // For simplicity, navigate to products or just show alert
-    alert('Reorder functionality will be available soon.');
+  const refreshOrders = () => queryClient.invalidateQueries({ queryKey: ['orders'] });
+
+  const handlePay = async (order) => {
+    setNotice('');
+    if (!config?.razorpay_enabled) {
+      setDemoOrder(order);
+      return;
+    }
+    setPayingId(order.id);
+    try {
+      if (await payWithRazorpay(order, user)) setNotice('Payment received. Thank you!');
+    } catch (err) {
+      setNotice(getErrorMessage(err, err.message));
+    } finally {
+      setPayingId(null);
+      refreshOrders();
+    }
   };
+
+  const canPay = (order) =>
+    (config?.razorpay_enabled || config?.demo_payments) &&
+    order.payment_method === 'razorpay' &&
+    order.payment_status !== 'completed' &&
+    order.order_status === 'pending';
 
   return (
     <div className="p-8 max-w-7xl mx-auto pt-24 min-h-screen">
       <h1 className="text-3xl font-display font-bold text-white mb-8 tracking-widest">ORDER HISTORY</h1>
+      {notice && <p role="status" className="mb-6 p-4 border border-white/20 rounded text-gray-200">{notice}</p>}
+      {demoOrder && (
+        <PaymentModal
+          amount={demoOrder.total_price}
+          orderNumber={demoOrder.order_number}
+          onClose={() => setDemoOrder(null)}
+          onConfirm={async () => {
+            await api.post(`orders/${demoOrder.order_number}/mark-paid/`);
+            setDemoOrder(null);
+            refreshOrders();
+          }}
+        />
+      )}
       {isLoading ? (
         <div className="text-gray-400">Loading orders...</div>
       ) : orders?.length === 0 ? (
         <GlassCard className="p-12 text-center flex flex-col items-center justify-center">
           <Package size={48} className="text-gray-500 mb-4" />
           <h2 className="text-2xl font-bold text-white mb-2">No Orders Yet</h2>
-          <p className="text-gray-400 mb-8 font-light">You haven't placed any orders.</p>
+          <p className="text-gray-400 mb-8 font-light">You haven&apos;t placed any orders.</p>
           <Button variant="primary" onClick={() => navigate('/products')} className="px-8 py-3">START SHOPPING</Button>
         </GlassCard>
       ) : (
@@ -87,7 +128,7 @@ export default function Orders() {
                   <div className="flex items-center gap-2 border border-white/20 px-3 py-1.5 rounded bg-black/50 text-white">
                     <span className="uppercase tracking-widest text-[10px] text-gray-400">Payment:</span>
                     <span className={`uppercase tracking-widest text-[10px] font-bold ${order.payment_status === 'completed' ? 'text-green-400' : order.payment_status === 'failed' ? 'text-red-400' : 'text-yellow-400'}`}>
-                      {order.payment_status === 'completed' ? 'PAID' : order.payment_status}
+                      {order.payment_status === 'completed' ? 'PAID' : order.payment_method === 'cod' ? 'CASH ON DELIVERY' : order.payment_status}
                     </span>
                   </div>
                   <div className={`flex items-center gap-2 border px-3 py-1.5 rounded bg-black/50 ${order.order_status === 'cancelled' ? 'border-red-500/50 text-red-400' : 'border-white/20 text-white'}`}>
@@ -122,7 +163,7 @@ export default function Orders() {
                       }}
                     ></div>
                     
-                    {timelineSteps.map((step, idx) => {
+                    {timelineSteps.map((step) => {
                       const status = getStepStatus(order.order_status, step.key);
                       return (
                         <div key={step.key} className="relative z-10 flex flex-col items-center gap-2">
@@ -139,7 +180,7 @@ export default function Orders() {
                 {order.items.map(item => (
                   <div key={item.id} className="flex items-center gap-4">
                     <div className="w-16 h-16 bg-gray-900 rounded overflow-hidden flex-shrink-0">
-                       <img src={item.product_image || 'https://via.placeholder.com/100'} alt={item.product_name} className="w-full h-full object-cover" />
+                       <img src={item.product_image || '/placeholder.svg'} alt={item.product_name} className="w-full h-full object-cover" />
                     </div>
                     <div className="flex-1">
                       <div className="text-white font-bold">{item.product_name}</div>
@@ -162,9 +203,11 @@ export default function Orders() {
                       <X size={14} /> Cancel Order
                     </Button>
                   )}
-                  <Button variant="outline" className="border-white/20 text-gray-300 hover:bg-white/10 text-xs px-3 py-1.5 flex items-center gap-2" onClick={() => handleReorder(order)}>
-                    <RotateCcw size={14} /> Reorder
-                  </Button>
+                  {canPay(order) && (
+                    <Button className="text-xs px-3 py-1.5 gap-2" isLoading={payingId === order.id} onClick={() => handlePay(order)}>
+                      <CreditCard size={14} /> Pay now
+                    </Button>
+                  )}
                   <Button variant="outline" className="border-white/20 text-gray-300 hover:bg-white/10 text-xs px-3 py-1.5 flex items-center gap-2" onClick={async () => {
                     if (order.payment_status !== 'completed') {
                       alert('Invoice is only available for paid orders.');
@@ -178,8 +221,9 @@ export default function Orders() {
                       link.setAttribute('download', `Invoice_${order.order_number}.pdf`);
                       document.body.appendChild(link);
                       link.click();
-                      link.parentNode.removeChild(link);
-                    } catch (err) {
+                      link.remove();
+                      window.URL.revokeObjectURL(url);
+                    } catch {
                       alert('Failed to download invoice.');
                     }
                   }}>

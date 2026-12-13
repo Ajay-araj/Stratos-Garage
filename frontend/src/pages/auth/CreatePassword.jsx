@@ -2,27 +2,11 @@ import React, { useState } from 'react';
 import { useNavigate, useLocation, Navigate } from 'react-router-dom';
 import { useMutation } from '@tanstack/react-query';
 import api from '../../services/api';
+import { getErrorMessage } from '../../utils/errors';
 import Button from '../../components/ui/Button';
 import Input from '../../components/ui/Input';
 import GlassCard from '../../components/ui/GlassCard';
 import { motion } from 'framer-motion';
-
-function parseError(data) {
-  if (!data) return 'Failed to create password. Please try again.';
-  if (typeof data.message === 'string') return data.message;
-  if (typeof data.error === 'string') return data.error;
-  // DRF field-level errors
-  if (data.errors && typeof data.errors === 'object') {
-    const first = Object.values(data.errors)[0];
-    if (Array.isArray(first)) return first[0];
-  }
-  if (typeof data === 'object') {
-    const first = Object.values(data)[0];
-    if (Array.isArray(first)) return first[0];
-    if (typeof first === 'string') return first;
-  }
-  return 'Failed to create password. Please try again.';
-}
 
 // Password strength indicator
 function PasswordStrength({ password }) {
@@ -75,8 +59,7 @@ export default function CreatePassword() {
       });
     },
     onError: (error) => {
-      console.error('CreatePassword error:', error.response?.status, error.response?.data);
-      setErrorMsg(parseError(error.response?.data));
+      setErrorMsg(getErrorMessage(error, 'Failed to create password. Please try again.'));
     },
   });
 

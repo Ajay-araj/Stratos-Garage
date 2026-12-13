@@ -11,6 +11,7 @@ import logging
 from celery import shared_task
 from django.core.mail import EmailMultiAlternatives
 from django.conf import settings
+from django.utils.html import escape
 
 logger = logging.getLogger(__name__)
 
@@ -129,13 +130,14 @@ def _cta_button(label: str, url: str) -> str:
 # Helper — send with retry on transient failure
 # ──────────────────────────────────────────────────────────────────────────────
 
-def _send(subject: str, plain: str, html: str, recipient: str):
+def _send(subject: str, plain: str, html: str, recipient: str, reply_to: str = ''):
     """Build and send a multipart email. Raises on failure so Celery can retry."""
     msg = EmailMultiAlternatives(
         subject=subject,
         body=plain,
         from_email=settings.DEFAULT_FROM_EMAIL,
         to=[recipient],
+        reply_to=[reply_to] if reply_to else None,
     )
     msg.attach_alternative(html, "text/html")
     msg.send(fail_silently=False)
@@ -176,7 +178,7 @@ def send_welcome_email_task(self, user_email: str, first_name: str):
     try:
         content = (
             _heading("Welcome to Stratos Garage")
-            + _para(f"Hello <strong>{first_name}</strong>,")
+            + _para(f"Hello <strong>{escape(first_name)}</strong>,")
             + _para(
                 "Your account is now fully activated. Welcome to the premier destination "
                 "for motorcycle performance parts and riding gear."
@@ -209,8 +211,8 @@ def send_login_notification_task(self, user_email: str, ip_address: str, user_ag
             + _para("A new sign-in to your Stratos Garage account was detected.")
             + _info_table([
                 ("Time", timestamp),
-                ("IP Address", ip_address),
-                ("Device", device_display),
+                ("IP Address", escape(ip_address)),
+                ("Device", escape(device_display)),
             ])
             + _divider()
             + _para(
@@ -240,7 +242,7 @@ def send_password_reset_email_task(self, user_email: str, username: str, reset_u
     try:
         content = (
             _heading("Reset Your Password")
-            + _para(f"Hi <strong>{username}</strong>,")
+            + _para(f"Hi <strong>{escape(username)}</strong>,")
             + _para("We received a request to reset your Stratos Garage password. Click the button below to proceed.")
             + _cta_button("RESET PASSWORD", reset_url)
             + _divider()
@@ -275,7 +277,7 @@ def send_order_confirmation_email_task(
     try:
         content = (
             _heading("Order Confirmed")
-            + _para(f"Thank you, <strong>{first_name}</strong>! Your order has been placed successfully.")
+            + _para(f"Thank you, <strong>{escape(first_name)}</strong>! Your order has been placed successfully.")
             + _info_table([
                 ("Order ID", f"#{order_id}"),
                 ("Total", order_total),
@@ -314,7 +316,7 @@ def send_order_status_email_task(
     try:
         content = (
             _heading(f"Order {status.capitalize()}")
-            + _para(f"Hello <strong>{first_name}</strong>,")
+            + _para(f"Hello <strong>{escape(first_name)}</strong>,")
             + _para(f"The status of your order <strong>#{order_id}</strong> has been updated to: <strong>{status.capitalize()}</strong>.")
             + _divider()
             + _para(message)
@@ -348,15 +350,15 @@ def send_seller_new_order_email_task(
     try:
         content = (
             _heading("New Order Received")
-            + _para(f"Hello <strong>{seller_store_name}</strong>,")
-            + _para(f"Great news! You have received a new order (#{order_id}) from <strong>{buyer_name}</strong>.")
+            + _para(f"Hello <strong>{escape(seller_store_name)}</strong>,")
+            + _para(f"Great news! You have received a new order (#{order_id}) from <strong>{escape(buyer_name)}</strong>.")
             + _divider()
             + _para("<strong>Items Ordered:</strong>")
             + f'<div style="background:#050505;border:1px solid #1e1e1e;padding:16px 20px;'
               f'color:#aaaaaa;font-size:13px;line-height:1.8;margin:0 0 20px;">{items_summary}</div>'
             + _para("<strong>Shipping Address:</strong>")
             + f'<div style="background:#050505;border:1px solid #1e1e1e;padding:16px 20px;'
-              f'color:#aaaaaa;font-size:13px;line-height:1.8;margin:0 0 20px;">{shipping_address}</div>'
+              f'color:#aaaaaa;font-size:13px;line-height:1.8;margin:0 0 20px;">{escape(shipping_address)}</div>'
             + _divider()
             + _para("Please log in to your Seller Dashboard to update the order status once shipped.", muted=True)
         )
@@ -382,7 +384,7 @@ def send_seller_approval_email_task(self, user_email: str, seller_name: str, app
         if approved:
             content = (
                 _heading("Seller Account Approved")
-                + _para(f"Congratulations, <strong>{seller_name}</strong>!")
+                + _para(f"Congratulations, <strong>{escape(seller_name)}</strong>!")
                 + _para(
                     "Your Stratos Garage seller account has been <strong>approved</strong>. "
                     "You can now list products and start selling."
@@ -395,7 +397,7 @@ def send_seller_approval_email_task(self, user_email: str, seller_name: str, app
         else:
             content = (
                 _heading("Seller Application Update")
-                + _para(f"Hi <strong>{seller_name}</strong>,")
+                + _para(f"Hi <strong>{escape(seller_name)}</strong>,")
                 + _para(
                     "After review, we were unable to approve your seller application at this time. "
                     "Please contact support if you believe this is an error."
@@ -412,50 +414,58 @@ def send_seller_approval_email_task(self, user_email: str, seller_name: str, app
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Task 7 — Cleanup stale unverified accounts + expired OTPs
-# Runs on schedule via Celery Beat (see settings CELERY_BEAT_SCHEDULE)
-# Also safe to call manually: cleanup_unverified_accounts_task.delay()
+# Contact form
+# ──────────────────────────────────────────────────────────────────────────────
+
+@shared_task(bind=True, max_retries=3, default_retry_delay=30)
+def send_contact_email_task(self, recipient: str, name: str, email: str, message: str):
+    try:
+        content = (
+            _heading("Contact Form")
+            + _info_table([("Name", escape(name)), ("Email", escape(email))])
+            + _para(escape(message).replace("\n", "<br>"))
+        )
+        _send(
+            subject=f"Contact form: {' '.join(name.split())}",
+            plain=f"From: {name} <{email}>\n\n{message}",
+            html=_base_html(content),
+            recipient=recipient,
+            reply_to=email,
+        )
+    except Exception as exc:
+        logger.error(f"[email] Contact form message failed: {exc}")
+        raise self.retry(exc=exc)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Task 7 — Cleanup unfinished sign-ups + old OTPs (Celery Beat, every 6 hours)
 # ──────────────────────────────────────────────────────────────────────────────
 
 @shared_task
 def cleanup_unverified_accounts_task():
     """
-    Delete user accounts that:
-      - are NOT email verified
-      - were created more than 24 hours ago
-      - have no active (unused, non-expired) OTPs
-
-    Also purges all EmailOTP entries older than 24 hours.
+    Delete sign-ups that were never finished within 24 hours, and OTPs older than that.
+    Staff, and any account that was ever active, are never touched.
     """
-    from django.utils import timezone
-    from django.contrib.auth import get_user_model
     from datetime import timedelta
 
-    User = get_user_model()
+    from django.contrib.auth import get_user_model
+    from django.utils import timezone
+    from users.models import EmailOTP
 
-    try:
-        # Import inline to avoid circular imports at module level
-        from users.models import EmailOTP
+    cutoff = timezone.now() - timedelta(hours=24)
+    otp_count, _ = EmailOTP.objects.filter(created_at__lt=cutoff).delete()
 
-        cutoff = timezone.now() - timedelta(hours=24)
+    user_count = 0
+    stale = get_user_model().objects.filter(
+        is_email_verified=False, is_active=False, is_staff=False, is_superuser=False,
+        last_login__isnull=True, date_joined__lt=cutoff,
+    )
+    for user in stale:
+        if user.has_usable_password():
+            continue  # finished sign-up earlier and was deactivated by an admin
+        user.delete()
+        user_count += 1
 
-        # Delete expired OTP records first
-        expired_otps = EmailOTP.objects.filter(created_at__lt=cutoff)
-        otp_count = expired_otps.count()
-        expired_otps.delete()
-        logger.info(f"[cleanup] Deleted {otp_count} expired OTP records.")
-
-        # Delete unverified users older than 24h with no pending valid OTPs
-        stale_users = User.objects.filter(
-            is_email_verified=False,
-            date_joined__lt=cutoff,
-        )
-        user_count = stale_users.count()
-        stale_users.delete()
-        logger.info(f"[cleanup] Deleted {user_count} stale unverified user accounts.")
-
-        return {'deleted_otps': otp_count, 'deleted_users': user_count}
-
-    except Exception as exc:
-        logger.error(f"[cleanup] Cleanup task failed: {exc}")
-        return {'error': str(exc)}
+    logger.info(f"[cleanup] Deleted {otp_count} old OTPs and {user_count} unfinished sign-ups.")
+    return {'deleted_otps': otp_count, 'deleted_users': user_count}

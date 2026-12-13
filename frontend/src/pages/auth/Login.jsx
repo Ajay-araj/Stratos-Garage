@@ -3,27 +3,12 @@ import { useNavigate, useLocation, Link } from 'react-router-dom';
 import { useMutation } from '@tanstack/react-query';
 import { Eye, EyeOff } from 'lucide-react';
 import api from '../../services/api';
+import { getErrorMessage } from '../../utils/errors';
 import useAuthStore from '../../store/useAuthStore';
 import Button from '../../components/ui/Button';
 import Input from '../../components/ui/Input';
 import GlassCard from '../../components/ui/GlassCard';
 import { motion } from 'framer-motion';
-
-function parseLoginError(data) {
-  if (!data) return 'Invalid email or password.';
-  if (data.needs_verification) return null; // handled by redirect
-  if (typeof data.detail === 'string') return data.detail;
-  if (typeof data.message === 'string') return data.message;
-  if (typeof data.error === 'string') return data.error;
-  // DRF non-field errors array
-  if (Array.isArray(data.non_field_errors)) return data.non_field_errors[0];
-  if (typeof data === 'object') {
-    const first = Object.values(data)[0];
-    if (Array.isArray(first)) return first[0];
-    if (typeof first === 'string') return first;
-  }
-  return 'Invalid email or password.';
-}
 
 export default function Login() {
   const [email, setEmail] = useState('');
@@ -46,15 +31,16 @@ export default function Login() {
       navigate(from, { replace: true });
     },
     onError: (error) => {
-      console.error('Login error:', error.response?.status, error.response?.data);
       const data = error.response?.data;
 
       // Backend signals email not yet verified — redirect to OTP
-      if (data?.needs_verification) {
-        navigate('/verify-otp', { state: { email } });
+      if (data?.errors?.needs_verification) {
+        navigate('/verify-otp', {
+          state: { email, message: 'Please verify your email first. Press "Resend code" to get a new code.' },
+        });
         return;
       }
-      setErrorMsg(parseLoginError(data));
+      setErrorMsg(getErrorMessage(error, 'Invalid email or password.'));
     },
   });
 

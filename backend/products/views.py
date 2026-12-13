@@ -3,6 +3,7 @@ from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework import status
 from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
+from django.db import transaction
 from django.shortcuts import get_object_or_404
 from django.db.models import Q, Avg, Count, Min, Exists, OuterRef, F
 
@@ -17,10 +18,10 @@ from .serializers import (
     ProductVariantSerializer, ProductVariantWriteSerializer,
     ProductImageSerializer, AttributeTypeSerializer,
     BikeCompatibilitySerializer, CouponSerializer, CouponValidateSerializer,
-    ReviewSerializer,
+    ReviewSerializer, ProductStockSerializer, validate_images,
 )
-from inventory.models import Inventory, InventoryLog
-from Stratosgarage.permissions import IsVerifiedSeller, IsProductOwner, IsAdminUser, IsVerifiedSellerOrBuyer
+from inventory.models import Inventory, InventoryLog, StockReservation
+from Stratosgarage.permissions import IsVerifiedSeller, IsProductOwner, IsAdminUser, IsSellerWithVerifiedEmail
 
 
 # ─── Categories ───────────────────────────────────────────────────────────────
@@ -80,7 +81,7 @@ class ProductListView(APIView):
             qs = qs.filter(Q(category__slug=category) | Q(category__parent__slug=category))
 
         seller_id = request.query_params.get('seller')
-        if seller_id:
+        if seller_id and seller_id.isdigit():
             qs = qs.filter(seller_id=seller_id)
 
         brand = request.query_params.get('brand')
@@ -161,7 +162,7 @@ class ProductDetailView(APIView):
 
 
 class ProductCreateView(APIView):
-    permission_classes = [IsAuthenticated, IsVerifiedSellerOrBuyer]
+    permission_classes = [IsAuthenticated, IsSellerWithVerifiedEmail]
     parser_classes = [JSONParser, MultiPartParser, FormParser]
 
     def post(self, request):
@@ -174,46 +175,49 @@ class ProductCreateView(APIView):
             }
         )
         
+        if seller.verification_status in ('rejected', 'suspended'):
+            return Response(
+                {'error': 'Your seller account is not allowed to add products.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        data = request.data.dict() if hasattr(request.data, 'dict') else dict(request.data)
         # request.data might have 'price' but serializer expects 'base_price'
-        data = request.data.dict() if hasattr(request.data, 'dict') else request.data.copy()
         if 'price' in data and 'base_price' not in data:
             data['base_price'] = data['price']
 
         serializer = ProductWriteSerializer(data=data)
-        if serializer.is_valid():
-            product = serializer.save(seller=seller)
+        serializer.is_valid(raise_exception=True)
+        stock_serializer = ProductStockSerializer(data={
+            'stock': data.get('stock', 1),
+            'sku': data.get('sku') or '',
+        })
+        stock_serializer.is_valid(raise_exception=True)
+        images = validate_images(request.FILES.getlist('images'))
 
-            # Create default variant
-            price = data.get('price', product.base_price)
-            stock = data.get('stock', 1)
-            sku = data.get('sku', f"SKU-{product.id}-{product.created_at.timestamp()}")
-            
+        with transaction.atomic():
+            product = serializer.save(seller=seller)
             variant = ProductVariant.objects.create(
                 product=product,
-                sku=sku,
-                price=price
+                sku=stock_serializer.validated_data['sku'] or f'SG-{product.pk:06d}',
+                price=product.base_price,
             )
-            Inventory.objects.create(variant=variant, quantity_available=stock)
-
-            # Upload Images if any
-            images = request.FILES.getlist('images')
+            Inventory.objects.create(
+                variant=variant, quantity_available=stock_serializer.validated_data['stock'],
+            )
             for i, img in enumerate(images):
                 ProductImage.objects.create(
-                    product=product,
-                    image=img,
-                    alt_text=product.name,
-                    is_primary=(i == 0)
+                    product=product, image=img, alt_text=product.name, is_primary=(i == 0),
                 )
 
-            return Response(
-                ProductDetailSerializer(product, context={'request': request}).data,
-                status=status.HTTP_201_CREATED,
-            )
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        return Response(
+            ProductDetailSerializer(product, context={'request': request}).data,
+            status=status.HTTP_201_CREATED,
+        )
 
 
 class ProductManageView(APIView):
-    permission_classes = [IsAuthenticated, IsVerifiedSellerOrBuyer]
+    permission_classes = [IsAuthenticated, IsSellerWithVerifiedEmail]
     parser_classes = [JSONParser, MultiPartParser, FormParser]
 
     def get_product(self, request, slug):
@@ -260,26 +264,31 @@ class ProductDeleteView(APIView):
         else:
             product = get_object_or_404(Product, slug=slug, seller__user=request.user)
         
-        # Delete image files from storage
-        for img in product.images.all():
-            if img.image:
-                img.image.delete(save=False)
-                
-        # Delete variants images if any (assuming variants might have images)
-        for variant in product.variants.all():
-            for v_img in variant.images.all():
-                if v_img.image:
-                    v_img.image.delete(save=False)
-                    
-        # Database records will be cascade deleted
-        product.delete()
+        from orders.models import OrderItem
+        if OrderItem.objects.filter(variant__product=product).exists():
+            # Past orders refer to this product, so hide it instead of deleting it.
+            product.is_active = False
+            product.save(update_fields=['is_active'])
+            return Response(
+                {'message': 'This product has orders, so it was archived instead of deleted.', 'archived': True},
+                status=status.HTTP_200_OK,
+            )
+
+        files = [img.image for img in product.images.all() if img.image]
+        with transaction.atomic():
+            # These rows use on_delete=RESTRICT and would otherwise block the delete.
+            StockReservation.objects.filter(variant__product=product).delete()
+            InventoryLog.objects.filter(variant__product=product).delete()
+            product.delete()
+        for file in files:
+            file.delete(save=False)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 # ─── Variants ─────────────────────────────────────────────────────────────────
 
 class VariantListCreateView(APIView):
-    permission_classes = [IsAuthenticated, IsVerifiedSellerOrBuyer]
+    permission_classes = [IsAuthenticated, IsSellerWithVerifiedEmail]
 
     def get(self, request, slug):
         product = get_object_or_404(Product, slug=slug, seller__user=request.user)
@@ -305,7 +314,7 @@ class VariantListCreateView(APIView):
 
 
 class VariantManageView(APIView):
-    permission_classes = [IsAuthenticated, IsVerifiedSellerOrBuyer]
+    permission_classes = [IsAuthenticated, IsSellerWithVerifiedEmail]
 
     def get_variant(self, request, variant_id):
         return get_object_or_404(ProductVariant, pk=variant_id, product__seller__user=request.user)
@@ -317,6 +326,10 @@ class VariantManageView(APIView):
             serializer.save()
             # Refresh to avoid returning stale in-memory state
             variant.refresh_from_db()
+            # Product lists show base_price: keep it equal to the cheapest active variant.
+            lowest = variant.product.variants.filter(is_active=True).aggregate(p=Min('price'))['p']
+            if lowest is not None:
+                Product.objects.filter(pk=variant.product_id).update(base_price=lowest)
             return Response(ProductVariantSerializer(variant).data)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
@@ -330,12 +343,12 @@ class VariantManageView(APIView):
 # ─── Product Images ───────────────────────────────────────────────────────────
 
 class ProductImageUploadView(APIView):
-    permission_classes = [IsAuthenticated, IsVerifiedSellerOrBuyer]
+    permission_classes = [IsAuthenticated, IsSellerWithVerifiedEmail]
     parser_classes = [MultiPartParser, FormParser]
 
     def post(self, request, slug):
         product = get_object_or_404(Product, slug=slug, seller__user=request.user)
-        images = request.FILES.getlist('images')
+        images = validate_images(request.FILES.getlist('images'))
         if not images:
             return Response({"error": "No images provided."}, status=status.HTTP_400_BAD_REQUEST)
         created = []
@@ -434,7 +447,7 @@ class BikeCompatibilityListView(APIView):
 
 class BikeCompatibilityCreateView(APIView):
     """POST /api/products/bikes/compatibility/ — Verified sellers or admins create bike entries."""
-    permission_classes = [IsAuthenticated, IsVerifiedSellerOrBuyer]
+    permission_classes = [IsAuthenticated, IsSellerWithVerifiedEmail]
 
     def post(self, request):
         serializer = BikeCompatibilitySerializer(data=request.data)
@@ -455,7 +468,7 @@ class BikeCompatibilityCreateView(APIView):
 
 class ProductBikeCompatibilityView(APIView):
     """POST /DELETE /api/products/<slug>/bikes/ — Seller links/unlinks bikes."""
-    permission_classes = [IsAuthenticated, IsVerifiedSellerOrBuyer]
+    permission_classes = [IsAuthenticated, IsSellerWithVerifiedEmail]
 
     def post(self, request, slug):
         product = get_object_or_404(Product, slug=slug, seller__user=request.user)

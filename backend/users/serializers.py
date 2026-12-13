@@ -1,9 +1,21 @@
 from rest_framework import serializers
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
-from django.contrib.auth import get_user_model
+from rest_framework.exceptions import AuthenticationFailed
+from django.contrib.auth import authenticate, get_user_model
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
 from .models import Address
 
 User = get_user_model()
+
+
+def check_password_strength(value):
+    """Apply AUTH_PASSWORD_VALIDATORS (too common, all digits, too short...)."""
+    try:
+        validate_password(value)
+    except DjangoValidationError as exc:
+        raise serializers.ValidationError(list(exc.messages))
+    return value
 
 
 class AddressSerializer(serializers.ModelSerializer):
@@ -20,8 +32,12 @@ class AddressSerializer(serializers.ModelSerializer):
 class UserSerializer(serializers.ModelSerializer):
     class Meta:
         model = User
-        fields = ['id', 'username', 'email', 'phone', 'role', 'profile_picture', 'created_at']
-        read_only_fields = ['id', 'role', 'created_at']
+        fields = [
+            'id', 'username', 'email', 'first_name', 'last_name', 'phone', 'role',
+            'profile_picture', 'is_email_verified', 'created_at',
+        ]
+        # Changing the email would skip OTP verification, so it is read-only.
+        read_only_fields = ['id', 'email', 'role', 'is_email_verified', 'created_at']
 
 
 class UserPublicSerializer(serializers.ModelSerializer):
@@ -44,7 +60,7 @@ class RegisterSerializer(serializers.Serializer):
 
 class CreatePasswordSerializer(serializers.Serializer):
     token = serializers.UUIDField()
-    password = serializers.CharField(write_only=True, min_length=8)
+    password = serializers.CharField(write_only=True, validators=[check_password_strength])
     password_confirm = serializers.CharField(write_only=True)
 
     def validate(self, attrs):
@@ -56,7 +72,7 @@ class CreatePasswordSerializer(serializers.Serializer):
 
 class ChangePasswordSerializer(serializers.Serializer):
     old_password = serializers.CharField(write_only=True)
-    new_password = serializers.CharField(write_only=True, min_length=8)
+    new_password = serializers.CharField(write_only=True, validators=[check_password_strength])
     new_password2 = serializers.CharField(write_only=True)
 
     def validate(self, attrs):
@@ -71,7 +87,7 @@ class ForgotPasswordSerializer(serializers.Serializer):
 
 class ResetPasswordSerializer(serializers.Serializer):
     token = serializers.UUIDField()
-    new_password = serializers.CharField(write_only=True, min_length=8)
+    new_password = serializers.CharField(write_only=True, validators=[check_password_strength])
     new_password2 = serializers.CharField(write_only=True)
 
     def validate(self, attrs):
@@ -97,27 +113,21 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
     )
 
     def validate(self, attrs):
-        from django.contrib.auth import authenticate
-
         email = attrs.get('email', '').lower().strip()
         password = attrs.get('password', '')
 
         user = authenticate(request=self.context.get('request'), email=email, password=password)
-
         if user is None:
-            raise serializers.ValidationError(
-                {'detail': 'Invalid email or password. Please try again.'}
-            )
-
-        if not user.is_active:
-            raise serializers.ValidationError(
-                {'detail': 'This account has been deactivated. Contact support.'}
-            )
+            # authenticate() refuses inactive users, so find out why to give a useful answer.
+            user = User.objects.filter(email__iexact=email).first()
+            if user and not user.has_usable_password():
+                self._needs_verification()  # sign-up was never finished
+            if user is None or not user.check_password(password):
+                raise AuthenticationFailed('Invalid email or password. Please try again.')
+            raise AuthenticationFailed('This account has been deactivated. Contact support.')
 
         if not user.is_email_verified:
-            raise serializers.ValidationError(
-                {'detail': 'Email not verified. Please complete OTP verification.', 'needs_verification': True}
-            )
+            self._needs_verification()
 
         # Generate JWT tokens
         refresh = self.get_token(user)
@@ -135,6 +145,13 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
             },
         }
         return data
+
+    @staticmethod
+    def _needs_verification():
+        raise serializers.ValidationError({
+            'detail': 'Email not verified. Please complete OTP verification.',
+            'needs_verification': True,
+        })
 
 
 class VerifyOTPSerializer(serializers.Serializer):

@@ -2,15 +2,15 @@ import React from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Link, useSearchParams, useNavigate } from 'react-router-dom';
 import api from '../../services/api';
+import Pagination from '../../components/ui/Pagination';
 import GlassCard from '../../components/ui/GlassCard';
 import { motion } from 'framer-motion';
 import { ShoppingCart, CreditCard, Heart } from 'lucide-react';
-import useCartStore from '../../store/useCartStore';
 import useAuthStore from '../../store/useAuthStore';
 import { formatINR } from '../../utils/currency';
 
 export default function ProductList() {
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const searchParam = searchParams.get('q');
   const categoryParam = searchParams.get('category');
   const navigate = useNavigate();
@@ -21,12 +21,21 @@ export default function ProductList() {
     }
   }, [categoryParam, navigate]);
   
-  const { data, isLoading } = useQuery({
-    queryKey: ['products', searchParam, categoryParam],
+  const page = Math.max(1, Number(searchParams.get('page')) || 1);
+  const changePage = (next) => {
+    setSearchParams((prev) => {
+      prev.set('page', next);
+      return prev;
+    });
+    window.scrollTo(0, 0);
+  };
+  const { data, isLoading, isError } = useQuery({
+    queryKey: ['products', searchParam, categoryParam, page],
     queryFn: () => api.get('products/', {
       params: {
         q: searchParam || undefined,
         category: categoryParam || undefined,
+        page,
       }
     }).then(res => res.data)
   });
@@ -91,6 +100,8 @@ export default function ProductList() {
             <div key={i} className="animate-pulse bg-white/5 rounded-xl h-80 border border-white/10"></div>
           ))}
         </div>
+      ) : isError ? (
+        <p className="text-center py-20 text-gray-400">Products could not be loaded. Please refresh in a minute.</p>
       ) : data?.results?.length === 0 ? (
         <div className="text-center py-20 text-gray-400 font-light text-xl">
           No products found matching your criteria.
@@ -102,7 +113,7 @@ export default function ProductList() {
               <Link to={`/products/${product.slug}`}>
                 <GlassCard className="h-full flex flex-col hover:border-white/30 transition-colors group cursor-pointer overflow-hidden p-4">
                   <div className="aspect-square bg-gray-900 mb-4 rounded-lg overflow-hidden relative">
-                      <img src={product.thumbnail_url || 'https://via.placeholder.com/400?text=No+Image'} alt={product.name} className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500" />
+                      <img src={product.thumbnail_url || '/placeholder.svg'} alt={product.name} className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500" />
                       <button 
                         onClick={(e) => handleToggleWishlist(e, product)}
                         className={`absolute top-2 right-2 p-2 rounded-full transition-colors z-10 ${wishlistProductIds.has(product.id) ? 'bg-red-500/90 text-white' : 'bg-black/50 text-white hover:bg-black/70'}`}
@@ -127,6 +138,7 @@ export default function ProductList() {
           ))}
         </div>
       )}
+      <Pagination page={page} totalPages={data?.total_pages} onChange={changePage} />
     </div>
   );
 }

@@ -2,21 +2,10 @@ import React, { useState, useRef, useEffect } from 'react';
 import { useNavigate, useLocation, Navigate } from 'react-router-dom';
 import { useMutation } from '@tanstack/react-query';
 import api from '../../services/api';
+import { getErrorMessage } from '../../utils/errors';
 import Button from '../../components/ui/Button';
 import GlassCard from '../../components/ui/GlassCard';
 import { motion } from 'framer-motion';
-
-function parseError(data) {
-  if (!data) return 'Verification failed. Please try again.';
-  if (typeof data.message === 'string') return data.message;
-  if (typeof data.error === 'string') return data.error;
-  if (typeof data === 'object') {
-    const first = Object.values(data)[0];
-    if (Array.isArray(first)) return first[0];
-    if (typeof first === 'string') return first;
-  }
-  return 'Verification failed. Please try again.';
-}
 
 export default function VerifyOTP() {
   const location = useLocation();
@@ -36,9 +25,6 @@ export default function VerifyOTP() {
       const token = response.data.token;
       navigate('/create-password', { state: { token, email } });
     },
-    onError: (error) => {
-      console.error('OTP verify error:', error.response?.status, error.response?.data);
-    },
   });
 
   const resendMutation = useMutation({
@@ -54,6 +40,8 @@ export default function VerifyOTP() {
     if (code.length === 6 && digits.every((d) => d !== '')) {
       verifyMutation.mutate({ email, code });
     }
+    // Only a changed code may trigger a submit, not a re-render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [code]);
 
   const handleDigitChange = (index, value) => {
@@ -91,7 +79,7 @@ export default function VerifyOTP() {
     return <Navigate to="/register" replace />;
   }
 
-  const errorMessage = verifyMutation.isError ? parseError(verifyMutation.error?.response?.data) : '';
+  const errorMessage = verifyMutation.isError ? getErrorMessage(verifyMutation.error, 'Verification failed. Please try again.') : '';
 
   return (
     <div className="min-h-screen flex items-center justify-center bg-black px-4 pt-16">
@@ -170,7 +158,7 @@ export default function VerifyOTP() {
             )}
             {resendMutation.isError && (
               <p className="text-red-400 text-xs">
-                {parseError(resendMutation.error?.response?.data)}
+                {getErrorMessage(resendMutation.error, 'Verification failed. Please try again.')}
               </p>
             )}
           </div>

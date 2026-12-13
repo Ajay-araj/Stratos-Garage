@@ -1,59 +1,46 @@
 """
-Fix existing orders that were delivered/confirmed but have payment_status=pending.
-Run: python fix_pending_payments.py
+One-time repair for old orders that were packed/shipped/delivered while payment_status
+stayed 'pending'.
 
-This is a one-time repair script for orders placed before the mark-paid fix.
+    python fix_pending_payments.py --dry-run   # default: only list them
+    python fix_pending_payments.py --apply     # mark them as paid
 """
-import os, django
-os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'Stratosgarage.settings.development')
-django.setup()
+import argparse
+import os
 
-from orders.models import Order
-from django.db.models import F
 
-# Orders that have progressed past pending but payment was never confirmed
-# These are orders where stock was deducted and work was done but payment_status is stuck
-fixable_statuses = ['payment_confirmed', 'packed', 'shipped', 'out_for_delivery', 'delivered']
+def get_default_settings_module():
+    return 'Stratosgarage.settings.production'
 
-orders_to_fix = Order.objects.filter(
-    payment_status='pending',
-    order_status__in=fixable_statuses
-)
 
-print(f"Found {orders_to_fix.count()} orders with mismatched payment/order status:")
-for o in orders_to_fix:
-    print(f"  #{o.order_number} | order_status={o.order_status} | payment_status={o.payment_status} | total={o.total_price}")
+def build_parser():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--dry-run', action='store_true', help='List the orders without changing them.')
+    mode.add_argument('--apply', action='store_true', help='Mark the listed orders as paid.')
+    return parser
 
-if orders_to_fix.count() == 0:
-    print("Nothing to fix.")
-else:
-    confirm = input("\nFix all of these? (yes/no): ").strip().lower()
-    if confirm == 'yes':
-        from sellers.models import Seller
-        from orders.models import OrderItem, Notification
 
-        for order in orders_to_fix:
-            order.payment_status = 'completed'
-            if order.order_status == 'pending':
-                order.order_status = 'payment_confirmed'
-            order.save(update_fields=['payment_status', 'order_status', 'updated_at'])
+def main():
+    args = build_parser().parse_args()
+    os.environ.setdefault('DJANGO_SETTINGS_MODULE', get_default_settings_module())
 
-            # Create notification
-            try:
-                Notification.objects.create(
-                    user=order.user,
-                    notification_type='payment_success',
-                    title=f"Payment Confirmed — Order #{order.order_number}",
-                    message=f"Payment for order #{order.order_number} has been confirmed.",
-                    related_order=order,
-                )
-            except Exception as e:
-                print(f"  Warning: Could not create notification for {order.order_number}: {e}")
+    import django
+    django.setup()
+    from orders.models import Order
+    from orders.services import mark_order_paid
 
-            print(f"  ✓ Fixed #{order.order_number}")
+    orders = list(Order.objects.filter(
+        payment_status='pending',
+        order_status__in=['payment_confirmed', 'packed', 'shipped', 'out_for_delivery', 'delivered'],
+    ).exclude(payment_method='cod'))
+    print(f'Found {len(orders)} order(s) with a mismatched payment status.')
+    for order in orders:
+        print(f'  #{order.order_number} | {order.order_status} | {order.total_price}')
+        if args.apply:
+            mark_order_paid(order.pk)
+    print('Done.' if args.apply else 'Nothing changed. Re-run with --apply to fix them.')
 
-        print(f"\nFixed {orders_to_fix.count()} orders successfully.")
-        print("Run the revenue diagnostic again to verify:")
-        print("  python diagnose_revenue.py")
-    else:
-        print("Aborted.")
+
+if __name__ == '__main__':
+    main()

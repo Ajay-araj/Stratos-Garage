@@ -54,7 +54,7 @@ class ShippingAddressSerializer(serializers.Serializer):
     shipping_name = serializers.CharField(max_length=255)
     shipping_phone = serializers.CharField(max_length=20)
     shipping_address_line1 = serializers.CharField(max_length=255)
-    shipping_address_line2 = serializers.CharField(max_length=255, required=False, default='')
+    shipping_address_line2 = serializers.CharField(max_length=255, required=False, default='', allow_blank=True)
     shipping_city = serializers.CharField(max_length=100)
     shipping_state = serializers.CharField(max_length=100)
     shipping_pincode = serializers.CharField(max_length=20)
@@ -103,7 +103,7 @@ class OrderSerializer(serializers.ModelSerializer):
     class Meta:
         model = Order
         fields = [
-            'id', 'order_number', 'order_status', 'payment_status',
+            'id', 'order_number', 'order_status', 'payment_status', 'payment_method',
             'subtotal', 'coupon_code', 'coupon_discount', 'total_price',
             'shipping_name', 'shipping_phone',
             'shipping_address_line1', 'shipping_address_line2',

@@ -1,15 +1,26 @@
 import React, { useState } from 'react';
 import { motion } from 'framer-motion';
-import { Mail, MapPin, Phone, Send } from 'lucide-react';
+import { Mail, MapPin, Send } from 'lucide-react';
 import GlassCard from '../components/ui/GlassCard';
+import api from '../services/api';
+import { getErrorMessage } from '../utils/errors';
 
 export default function Contact() {
-  const [sent, setSent] = useState(false);
+  const [status, setStatus] = useState('idle'); // idle | sending | sent
+  const [error, setError] = useState('');
+  const sent = status === 'sent';
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
-    setSent(true);
-    setTimeout(() => setSent(false), 5000);
+    setError('');
+    setStatus('sending');
+    try {
+      await api.post('contact/', Object.fromEntries(new FormData(e.target)));
+      setStatus('sent');
+    } catch (err) {
+      setError(getErrorMessage(err));
+      setStatus('idle');
+    }
   };
 
   return (
@@ -48,16 +59,6 @@ export default function Contact() {
                 <p className="text-gray-400">Stratos Garage HQ<br/>Bangalore, Karnataka, India</p>
               </div>
             </div>
-
-            <div className="flex items-start gap-4 hover:translate-x-2 transition-transform duration-300">
-              <div className="bg-white/10 p-3 rounded-full text-white">
-                <Phone size={24} />
-              </div>
-              <div>
-                <h3 className="text-white font-bold tracking-widest uppercase text-sm mb-1">Support Call</h3>
-                <p className="text-gray-400">+91 (800) 123-4567</p>
-              </div>
-            </div>
           </div>
         </motion.div>
 
@@ -72,23 +73,24 @@ export default function Contact() {
             </h2>
             {sent ? (
               <div className="bg-green-500/20 border border-green-500/50 text-green-400 p-4 rounded-lg flex items-center justify-center text-center">
-                Message sent successfully! We'll get back to you soon.
+                Message sent successfully! We&apos;ll get back to you soon.
               </div>
             ) : (
               <form onSubmit={handleSubmit} className="space-y-6">
                 <div>
                   <label className="block text-xs font-bold text-gray-400 uppercase tracking-widest mb-2">Name</label>
-                  <input required type="text" className="w-full bg-white/5 border border-white/10 rounded-lg px-4 py-3 text-white focus:outline-none focus:border-white/30 transition-colors" placeholder="John Doe" />
+                  <input required name="name" maxLength={120} type="text" className="w-full bg-white/5 border border-white/10 rounded-lg px-4 py-3 text-white focus:outline-none focus:border-white/30 transition-colors" placeholder="John Doe" />
                 </div>
                 <div>
                   <label className="block text-xs font-bold text-gray-400 uppercase tracking-widest mb-2">Email</label>
-                  <input required type="email" className="w-full bg-white/5 border border-white/10 rounded-lg px-4 py-3 text-white focus:outline-none focus:border-white/30 transition-colors" placeholder="john@example.com" />
+                  <input required name="email" type="email" className="w-full bg-white/5 border border-white/10 rounded-lg px-4 py-3 text-white focus:outline-none focus:border-white/30 transition-colors" placeholder="john@example.com" />
                 </div>
                 <div>
                   <label className="block text-xs font-bold text-gray-400 uppercase tracking-widest mb-2">Message</label>
-                  <textarea required rows="4" className="w-full bg-white/5 border border-white/10 rounded-lg px-4 py-3 text-white focus:outline-none focus:border-white/30 transition-colors resize-none" placeholder="How can we help you?"></textarea>
+                  <textarea required name="message" maxLength={4000} rows="4" className="w-full bg-white/5 border border-white/10 rounded-lg px-4 py-3 text-white focus:outline-none focus:border-white/30 transition-colors resize-none" placeholder="How can we help you?"></textarea>
                 </div>
-                <button type="submit" className="w-full bg-white text-black py-3 rounded-lg font-bold uppercase tracking-widest hover:bg-gray-200 transition-colors flex items-center justify-center gap-2">
+                {error && <p className="text-red-400 text-sm">{error}</p>}
+                <button type="submit" disabled={status === 'sending'} className="w-full bg-white text-black py-3 rounded-lg font-bold uppercase tracking-widest hover:bg-gray-200 transition-colors flex items-center justify-center gap-2">
                   <Send size={18} /> Send Message
                 </button>
               </form>

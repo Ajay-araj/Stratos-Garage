@@ -4,6 +4,7 @@ Django settings for Stratosgarage project — Production-grade.
 
 from pathlib import Path
 from datetime import timedelta
+import dj_database_url
 from decouple import config
 
 
@@ -18,12 +19,8 @@ SECRET_KEY = config('SECRET_KEY', default='django-insecure-dev-key-change-in-pro
 DEBUG = config('DEBUG', default=True, cast=bool)
 ALLOWED_HOSTS = split_csv(config('ALLOWED_HOSTS', default='localhost,127.0.0.1'), 'localhost,127.0.0.1')
 
-# Guard: refuse to start in production with the insecure default key
-if not DEBUG and SECRET_KEY == 'django-insecure-dev-key-change-in-production':
-    raise RuntimeError(
-        "SECRET_KEY must be changed from the insecure default before running in production. "
-        "Set a strong random value in the .env file."
-    )
+# Render injects the public hostname of the service; accept it automatically.
+RENDER_EXTERNAL_HOSTNAME = config('RENDER_EXTERNAL_HOSTNAME', default='')
 
 INSTALLED_APPS = [
     'django.contrib.admin',
@@ -52,6 +49,7 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
+    'whitenoise.middleware.WhiteNoiseMiddleware',
     'corsheaders.middleware.CorsMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
@@ -81,17 +79,26 @@ TEMPLATES = [
 WSGI_APPLICATION = 'Stratosgarage.wsgi.application'
 
 # ── Database ───────────────────────────────────────────────────────────────────
-DATABASES = {
-    'default': {
-        'ENGINE': 'django.db.backends.postgresql',
-        'NAME': config('DB_NAME', default='stratogarage_db'),
-        'USER': config('DB_USER', default='postgres'),
-        'PASSWORD': config('DB_PASSWORD', default='0000'),
-        'HOST': config('DB_HOST', default='127.0.0.1'),
-        'PORT': config('DB_PORT', default='5432'),
-        'CONN_MAX_AGE': 60,
+# Hosted databases (Neon, Render, Supabase...) give one DATABASE_URL.
+# Local / docker-compose setups can keep using the separate DB_* variables.
+DATABASE_URL = config('DATABASE_URL', default='')
+if DATABASE_URL:
+    DATABASES = {
+        'default': dj_database_url.parse(DATABASE_URL, conn_max_age=60, conn_health_checks=True)
     }
-}
+else:
+    DATABASES = {
+        'default': {
+            'ENGINE': 'django.db.backends.postgresql',
+            'NAME': config('DB_NAME', default='stratogarage_db'),
+            'USER': config('DB_USER', default='postgres'),
+            'PASSWORD': config('DB_PASSWORD', default='0000'),
+            'HOST': config('DB_HOST', default='127.0.0.1'),
+            'PORT': config('DB_PORT', default='5432'),
+            'CONN_MAX_AGE': 60,
+            'CONN_HEALTH_CHECKS': True,
+        }
+    }
 
 AUTH_USER_MODEL = 'users.User'
 
@@ -138,9 +145,10 @@ REST_FRAMEWORK = {
         'rest_framework.throttling.UserRateThrottle',
     ],
     'DEFAULT_THROTTLE_RATES': {
-        'anon': '100/hour',
-        'user': '1000/hour',
+        'anon': '2000/hour',
+        'user': '5000/hour',
         'login': '10/minute',
+        'contact': '5/hour',
     },
     'EXCEPTION_HANDLER': 'Stratosgarage.exceptions.custom_exception_handler',
     'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema',
@@ -158,19 +166,34 @@ SIMPLE_JWT = {
 }
 
 # ── CORS ───────────────────────────────────────────────────────────────────────
-CORS_ALLOWED_ORIGINS = split_csv(
-    config('CORS_ALLOWED_ORIGINS', default='http://localhost:5173,http://localhost:3000'),
-    'http://localhost:5173,http://localhost:3000',
+def split_origins(value: str, default: str):
+    # A trailing slash makes django-cors-headers refuse to start, so strip it.
+    return [origin.rstrip('/') for origin in split_csv(value, default)]
+
+
+FRONTEND_URL = config('FRONTEND_URL', default='http://localhost:3000').rstrip('/')
+
+CORS_ALLOWED_ORIGINS = split_origins(
+    config('CORS_ALLOWED_ORIGINS', default=''),
+    'http://localhost:3000,http://localhost:5173',
 )
+if FRONTEND_URL not in CORS_ALLOWED_ORIGINS:
+    CORS_ALLOWED_ORIGINS.append(FRONTEND_URL)
+# Optional, e.g. ^https://stratos-garage-.*\.vercel\.app$ for Vercel preview builds
+CORS_ALLOWED_ORIGIN_REGEXES = split_csv(config('CORS_ALLOWED_ORIGIN_REGEXES', default=''), '')
 CORS_ALLOW_CREDENTIALS = True
-CSRF_TRUSTED_ORIGINS = split_csv(config('CSRF_TRUSTED_ORIGINS', default=''), '')
-if not CSRF_TRUSTED_ORIGINS:
-    CSRF_TRUSTED_ORIGINS = list(dict.fromkeys(CORS_ALLOWED_ORIGINS + [config('FRONTEND_URL', default='http://localhost:5173')]))
+
+CSRF_TRUSTED_ORIGINS = split_origins(config('CSRF_TRUSTED_ORIGINS', default=''), '') or list(CORS_ALLOWED_ORIGINS)
+if RENDER_EXTERNAL_HOSTNAME:
+    CSRF_TRUSTED_ORIGINS.append(f'https://{RENDER_EXTERNAL_HOSTNAME}')
 
 # ── Razorpay (populate in .env) ────────────────────────────────────────────────
 RAZORPAY_KEY_ID = config('RAZORPAY_KEY_ID', default='')
 RAZORPAY_KEY_SECRET = config('RAZORPAY_KEY_SECRET', default='')
 RAZORPAY_WEBHOOK_SECRET = config('RAZORPAY_WEBHOOK_SECRET', default='')
+RAZORPAY_ENABLED = bool(RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET)
+# Simulated online payment (no money moves). Never active together with real Razorpay keys.
+DEMO_PAYMENTS = config('DEMO_PAYMENTS', default=False, cast=bool) and not RAZORPAY_ENABLED
 
 # ── Internationalization ───────────────────────────────────────────────────────
 LANGUAGE_CODE = 'en-us'
@@ -185,37 +208,70 @@ STATIC_ROOT = BASE_DIR / 'staticfiles'
 MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / 'media'
 
+# Uploaded images go to Cloudinary when CLOUDINARY_URL is set. Without it they are
+# kept on the local disk, which free hosts wipe on every restart/deploy.
+CLOUDINARY_URL = config('CLOUDINARY_URL', default='')
+CLOUDINARY_FOLDER = config('CLOUDINARY_FOLDER', default='stratos-garage')
+STORAGES = {
+    'default': {
+        'BACKEND': (
+            'Stratosgarage.storage.CloudinaryMediaStorage' if CLOUDINARY_URL
+            else 'django.core.files.storage.FileSystemStorage'
+        ),
+    },
+    'staticfiles': {
+        'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage',
+    },
+}
+
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
 # ── Security Headers (enforced when DEBUG=False) ─────────────────────────────────────────
-SECURE_BROWSER_XSS_FILTER = True
 SECURE_CONTENT_TYPE_NOSNIFF = True
 X_FRAME_OPTIONS = 'DENY'
-if not DEBUG:
-    SECURE_HSTS_SECONDS = 31536000          # 1 year
-    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
-    SECURE_HSTS_PRELOAD = True
-    SECURE_SSL_REDIRECT = True
-    SESSION_COOKIE_SECURE = True
-    CSRF_COOKIE_SECURE = True
-    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+# HTTPS redirects, HSTS and secure cookies are switched on in settings/production.py
 
-# ── Email (configure for production) ──────────────────────────────────────────
-EMAIL_BACKEND = config('EMAIL_BACKEND', default='django.core.mail.backends.smtp.EmailBackend')
+# ── Email ─────────────────────────────────────────────────────────────────────
+# Priority: explicit EMAIL_BACKEND > Brevo HTTP API > SMTP (Gmail) > console.
+# Brevo works over HTTPS, so it also works on hosts that block SMTP ports.
+BREVO_API_KEY = config('BREVO_API_KEY', default='')
 EMAIL_HOST = config('EMAIL_HOST', default='smtp.gmail.com')
 EMAIL_PORT = config('EMAIL_PORT', default=587, cast=int)
 EMAIL_USE_TLS = config('EMAIL_USE_TLS', default=True, cast=bool)
 EMAIL_HOST_USER = config('EMAIL_HOST_USER', default='')
 EMAIL_HOST_PASSWORD = config('EMAIL_HOST_PASSWORD', default='')
-DEFAULT_FROM_EMAIL = config('DEFAULT_FROM_EMAIL', default='Stratos Garage <noreply@stratosgarage.com>')
 EMAIL_TIMEOUT = 10  # seconds — prevent SMTP hangs from blocking workers
 
-FRONTEND_URL = config('FRONTEND_URL', default='http://localhost:5173')
+if BREVO_API_KEY:
+    _default_email_backend = 'Stratosgarage.email_backend.BrevoEmailBackend'
+elif EMAIL_HOST_USER and EMAIL_HOST_PASSWORD:
+    _default_email_backend = 'django.core.mail.backends.smtp.EmailBackend'
+else:
+    _default_email_backend = 'django.core.mail.backends.console.EmailBackend'
+EMAIL_BACKEND = config('EMAIL_BACKEND', default='') or _default_email_backend
+DEFAULT_FROM_EMAIL = config('DEFAULT_FROM_EMAIL', default='') or (
+    f'Stratos Garage <{EMAIL_HOST_USER or "noreply@stratosgarage.com"}>'
+)
+CONTACT_EMAIL = config('CONTACT_EMAIL', default='stratosgarage.dev@gmail.com')
 
-# ── Celery ────────────────────────────────────────────────────────────
-REDIS_URL = config('REDIS_URL', default='redis://127.0.0.1:6379/0')
-CELERY_BROKER_URL = REDIS_URL
-CELERY_RESULT_BACKEND = REDIS_URL
+# ── Redis & Celery (both optional) ────────────────────────────────────────────
+# Only set USE_CELERY=True when a Celery worker is really running; otherwise queued
+# emails would never be sent. When False, emails go out from a background thread.
+REDIS_URL = config('REDIS_URL', default='')
+USE_CELERY = config('USE_CELERY', default=False, cast=bool) and bool(REDIS_URL)
+
+if REDIS_URL:
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.redis.RedisCache',
+            'LOCATION': REDIS_URL,
+        }
+    }
+else:
+    CACHES = {'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache'}}
+
+CELERY_BROKER_URL = REDIS_URL or 'memory://'
+CELERY_RESULT_BACKEND = REDIS_URL or None
 CELERY_ACCEPT_CONTENT = ['json']
 CELERY_TASK_SERIALIZER = 'json'
 CELERY_RESULT_SERIALIZER = 'json'
@@ -264,50 +320,36 @@ LOGGING = {
             'class': 'logging.StreamHandler',
             'formatter': 'verbose',
         },
-        'file_django': {
-            'class': 'logging.handlers.RotatingFileHandler',
-            'filename': BASE_DIR / 'logs' / 'django.log',
-            'maxBytes': 10 * 1024 * 1024,  # 10 MB
-            'backupCount': 5,
-            'formatter': 'verbose',
-            'delay': True,  # only create file when first log record arrives
-        },
-        'file_app': {
-            'class': 'logging.handlers.RotatingFileHandler',
-            'filename': BASE_DIR / 'logs' / 'app.log',
-            'maxBytes': 10 * 1024 * 1024,
-            'backupCount': 5,
-            'formatter': 'verbose',
-            'delay': True,
-        },
     },
     'root': {
         'handlers': ['console'],
         'level': 'WARNING',
     },
     'loggers': {
+        'users': {'handlers': ['console'], 'level': 'INFO', 'propagate': False},
+        'Stratosgarage': {'handlers': ['console'], 'level': 'INFO', 'propagate': False},
         'django': {
-            'handlers': ['console', 'file_django'],
+            'handlers': ['console'],
             'level': config('DJANGO_LOG_LEVEL', default='INFO'),
             'propagate': False,
         },
         'django.security': {
-            'handlers': ['console', 'file_django'],
+            'handlers': ['console'],
             'level': 'WARNING',
             'propagate': False,
         },
         'payments': {
-            'handlers': ['console', 'file_app'],
+            'handlers': ['console'],
             'level': 'DEBUG',
             'propagate': False,
         },
         'orders': {
-            'handlers': ['console', 'file_app'],
+            'handlers': ['console'],
             'level': 'DEBUG',
             'propagate': False,
         },
         'inventory': {
-            'handlers': ['console', 'file_app'],
+            'handlers': ['console'],
             'level': 'INFO',
             'propagate': False,
         },

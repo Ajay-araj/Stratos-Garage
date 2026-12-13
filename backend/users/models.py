@@ -36,6 +36,13 @@ class User(AbstractUser):
             models.Index(fields=['role']),
         ]
 
+    def save(self, *args, **kwargs):
+        # `createsuperuser` has no OTP step, so without this a new admin could not log in.
+        if self._state.adding and self.is_superuser:
+            self.is_email_verified = True
+            self.role = 'admin'
+        super().save(*args, **kwargs)
+
     def __str__(self):
         return f"{self.username} ({self.role})"
 
@@ -114,6 +121,8 @@ class PasswordResetToken(models.Model):
 
     def __str__(self):
         return f"PasswordResetToken({self.user.username}, used={self.is_used})"
+
+
 class EmailOTP(models.Model):
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='otps')
     code = models.CharField(max_length=6)

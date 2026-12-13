@@ -3,73 +3,92 @@ Authentication & user management tests.
 Covers: register, login, logout, token refresh, forgot/reset password,
         profile, change password, address CRUD.
 """
+import re
+
 import pytest
+from django.core import mail
 from django.utils import timezone
 from datetime import timedelta
 from rest_framework import status
 
 
-# ─── Register ─────────────────────────────────────────────────────────────────
+# ─── Register → OTP → create password ─────────────────────────────────────────
+
+SIGNUP = {'first_name': 'New', 'last_name': 'Rider', 'email': 'New.Rider@test.com', 'role': 'buyer'}
+
+
+def _otp_from_email():
+    return re.search(r'code is: (\d{6})', mail.outbox[-1].body).group(1)
+
 
 @pytest.mark.django_db
 class TestRegister:
-    url = '/api/users/register/'
+    url = '/api/users/auth/register/'
+    verify_url = '/api/users/auth/verify-otp/'
+    password_url = '/api/users/auth/create-password/'
 
-    def test_register_success(self, api_client):
-        resp = api_client.post(self.url, {
-            'username': 'newuser', 'email': 'newuser@test.com',
-            'password': 'StrongPass123!', 'password2': 'StrongPass123!',
+    def test_full_signup_flow(self, api_client, django_user_model):
+        resp = api_client.post(self.url, SIGNUP)
+        assert resp.status_code == status.HTTP_200_OK
+        user = django_user_model.objects.get(email='new.rider@test.com')
+        assert not user.is_active
+
+        resp = api_client.post(self.verify_url, {'email': SIGNUP['email'], 'code': _otp_from_email()})
+        assert resp.status_code == status.HTTP_200_OK
+        resp = api_client.post(self.password_url, {
+            'token': resp.data['token'], 'password': 'StrongPass123!', 'password_confirm': 'StrongPass123!',
         })
-        assert resp.status_code == status.HTTP_201_CREATED
-        assert 'user' in resp.data
+        assert resp.status_code == status.HTTP_200_OK
+
+        resp = api_client.post('/api/users/auth/login/', {
+            'email': SIGNUP['email'], 'password': 'StrongPass123!',
+        })
+        assert resp.status_code == status.HTTP_200_OK
         assert resp.data['user']['role'] == 'buyer'
 
-    def test_register_as_seller(self, api_client):
-        resp = api_client.post(self.url, {
-            'username': 'sellerX', 'email': 'sellerX@test.com',
-            'password': 'StrongPass123!', 'password2': 'StrongPass123!',
-            'role': 'seller',
-        })
-        assert resp.status_code == status.HTTP_201_CREATED
-        assert resp.data['user']['role'] == 'seller'
+    def test_register_as_seller(self, api_client, django_user_model):
+        api_client.post(self.url, {**SIGNUP, 'role': 'seller'})
+        assert django_user_model.objects.get(email='new.rider@test.com').role == 'seller'
+
+    def test_cannot_register_as_admin(self, api_client):
+        resp = api_client.post(self.url, {**SIGNUP, 'role': 'admin'})
+        assert resp.status_code == status.HTTP_400_BAD_REQUEST
 
     def test_register_duplicate_email(self, api_client, buyer):
-        resp = api_client.post(self.url, {
-            'username': 'other', 'email': buyer.email,
-            'password': 'StrongPass123!', 'password2': 'StrongPass123!',
-        })
+        resp = api_client.post(self.url, {**SIGNUP, 'email': buyer.email.upper()})
         assert resp.status_code == status.HTTP_400_BAD_REQUEST
 
-    def test_register_duplicate_username(self, api_client, buyer):
-        resp = api_client.post(self.url, {
-            'username': buyer.username, 'email': 'unique@test.com',
-            'password': 'StrongPass123!', 'password2': 'StrongPass123!',
-        })
+    def test_register_again_has_cooldown(self, api_client):
+        api_client.post(self.url, SIGNUP)
+        resp = api_client.post(self.url, SIGNUP)
+        assert resp.status_code == status.HTTP_400_BAD_REQUEST
+        assert len(mail.outbox) == 1
+
+    def test_otp_locks_after_three_wrong_codes(self, api_client):
+        api_client.post(self.url, SIGNUP)
+        code = _otp_from_email()
+        wrong = '000000' if code != '000000' else '111111'
+        for _ in range(3):
+            api_client.post(self.verify_url, {'email': SIGNUP['email'], 'code': wrong})
+        resp = api_client.post(self.verify_url, {'email': SIGNUP['email'], 'code': code})
         assert resp.status_code == status.HTTP_400_BAD_REQUEST
 
-    def test_register_password_mismatch(self, api_client):
-        resp = api_client.post(self.url, {
-            'username': 'mismatch', 'email': 'mm@test.com',
-            'password': 'StrongPass123!', 'password2': 'WrongPass456!',
-        })
-        assert resp.status_code == status.HTTP_400_BAD_REQUEST
-
-    def test_register_weak_password(self, api_client):
-        resp = api_client.post(self.url, {
-            'username': 'weakuser', 'email': 'weak@test.com',
-            'password': '123', 'password2': '123',
+    def test_signup_weak_password(self, api_client):
+        api_client.post(self.url, SIGNUP)
+        token = api_client.post(
+            self.verify_url, {'email': SIGNUP['email'], 'code': _otp_from_email()},
+        ).data['token']
+        resp = api_client.post(self.password_url, {
+            'token': token, 'password': '12345678', 'password_confirm': '12345678',
         })
         assert resp.status_code == status.HTTP_400_BAD_REQUEST
 
     def test_register_invalid_email(self, api_client):
-        resp = api_client.post(self.url, {
-            'username': 'bademail', 'email': 'not-an-email',
-            'password': 'StrongPass123!', 'password2': 'StrongPass123!',
-        })
+        resp = api_client.post(self.url, {**SIGNUP, 'email': 'not-an-email'})
         assert resp.status_code == status.HTTP_400_BAD_REQUEST
 
     def test_register_missing_fields(self, api_client):
-        resp = api_client.post(self.url, {'username': 'incomplete'})
+        resp = api_client.post(self.url, {'first_name': 'incomplete'})
         assert resp.status_code == status.HTTP_400_BAD_REQUEST
 
 
@@ -77,38 +96,50 @@ class TestRegister:
 
 @pytest.mark.django_db
 class TestLogin:
-    url = '/api/users/login/'
+    url = '/api/users/auth/login/'
 
     def test_login_success(self, api_client, buyer):
-        resp = api_client.post(self.url, {
-            'username': buyer.username, 'password': 'TestPass123!',
-        })
+        resp = api_client.post(self.url, {'email': buyer.email, 'password': 'TestPass123!'})
         assert resp.status_code == status.HTTP_200_OK
         assert 'access' in resp.data
         assert 'refresh' in resp.data
 
     def test_login_wrong_password(self, api_client, buyer):
-        resp = api_client.post(self.url, {
-            'username': buyer.username, 'password': 'WrongPassword!',
-        })
+        resp = api_client.post(self.url, {'email': buyer.email, 'password': 'WrongPassword!'})
         assert resp.status_code == status.HTTP_401_UNAUTHORIZED
 
     def test_login_nonexistent_user(self, api_client):
-        resp = api_client.post(self.url, {
-            'username': 'ghost', 'password': 'anything',
-        })
+        resp = api_client.post(self.url, {'email': 'ghost@test.com', 'password': 'anything'})
         assert resp.status_code == status.HTTP_401_UNAUTHORIZED
 
     def test_login_empty_credentials(self, api_client):
         resp = api_client.post(self.url, {})
         assert resp.status_code == status.HTTP_400_BAD_REQUEST
 
+    def test_login_before_finishing_signup(self, api_client):
+        api_client.post('/api/users/auth/register/', SIGNUP)
+        resp = api_client.post(self.url, {'email': SIGNUP['email'], 'password': 'whatever'})
+        assert resp.status_code == status.HTTP_400_BAD_REQUEST
+        assert 'needs_verification' in resp.data['errors']
+
+    def test_deactivated_user_cannot_login(self, api_client, buyer):
+        buyer.is_active = False
+        buyer.save()
+        resp = api_client.post(self.url, {'email': buyer.email, 'password': 'TestPass123!'})
+        assert resp.status_code == status.HTTP_401_UNAUTHORIZED
+
+    def test_createsuperuser_can_login(self, api_client, django_user_model):
+        django_user_model.objects.create_superuser('boss', 'boss@test.com', 'TestPass123!')
+        resp = api_client.post(self.url, {'email': 'boss@test.com', 'password': 'TestPass123!'})
+        assert resp.status_code == status.HTTP_200_OK
+        assert resp.data['user']['role'] == 'admin'
+
 
 # ─── Token Refresh ────────────────────────────────────────────────────────────
 
 @pytest.mark.django_db
 class TestTokenRefresh:
-    url = '/api/users/token/refresh/'
+    url = '/api/users/auth/refresh/'
 
     def test_refresh_success(self, api_client, buyer):
         from rest_framework_simplejwt.tokens import RefreshToken
@@ -130,7 +161,7 @@ class TestTokenRefresh:
 
 @pytest.mark.django_db
 class TestLogout:
-    url = '/api/users/logout/'
+    url = '/api/users/auth/logout/'
 
     def test_logout_success(self, buyer_client, buyer):
         from rest_framework_simplejwt.tokens import RefreshToken
@@ -186,6 +217,11 @@ class TestProfile:
         assert resp.status_code == status.HTTP_200_OK
         assert resp.data['role'] == 'buyer'
 
+    def test_cannot_change_email_via_profile(self, buyer_client, buyer):
+        buyer_client.patch(self.url, {'email': 'someone.else@test.com'})
+        buyer.refresh_from_db()
+        assert buyer.email == 'buyer1@test.com'
+
     def test_profile_requires_auth(self, api_client):
         resp = api_client.get(self.url)
         assert resp.status_code == status.HTTP_401_UNAUTHORIZED
@@ -234,7 +270,7 @@ class TestChangePassword:
 
 @pytest.mark.django_db
 class TestForgotPassword:
-    url = '/api/users/forgot-password/'
+    url = '/api/users/auth/forgot-password/'
 
     def test_returns_ok_for_unknown_email(self, api_client):
         """Never reveal whether the email exists."""
@@ -252,8 +288,8 @@ class TestForgotPassword:
 
 @pytest.mark.django_db
 class TestResetPassword:
-    forgot_url = '/api/users/forgot-password/'
-    reset_url = '/api/users/reset-password/'
+    forgot_url = '/api/users/auth/forgot-password/'
+    reset_url = '/api/users/auth/reset-password/'
 
     def _get_valid_token(self, buyer):
         from users.models import PasswordResetToken
@@ -274,6 +310,17 @@ class TestResetPassword:
         assert resp.status_code == status.HTTP_200_OK
         buyer.refresh_from_db()
         assert buyer.check_password('BrandNewPass123!')
+
+    def test_reset_does_not_reactivate_disabled_user(self, api_client, buyer):
+        buyer.is_active = False
+        buyer.save()
+        api_client.post(self.reset_url, {
+            'token': str(self._get_valid_token(buyer).token),
+            'new_password': 'BrandNewPass123!',
+            'new_password2': 'BrandNewPass123!',
+        })
+        buyer.refresh_from_db()
+        assert buyer.is_active is False
 
     def test_reset_token_is_consumed(self, api_client, buyer):
         """Token must be marked as used after first successful reset."""

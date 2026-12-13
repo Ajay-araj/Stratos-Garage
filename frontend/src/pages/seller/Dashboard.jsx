@@ -1,11 +1,27 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Package, Plus, Edit2, Trash2, Save, X, Archive } from 'lucide-react';
 import GlassCard from '../../components/ui/GlassCard';
 import Button from '../../components/ui/Button';
 import api from '../../services/api';
+import { getErrorMessage } from '../../utils/errors';
 import { formatINR } from '../../utils/currency';
+
+const FLOW = ['pending', 'payment_confirmed', 'packed', 'shipped', 'out_for_delivery', 'delivered'];
+
+/** The current status plus the changes the backend accepts from here. */
+function statusOptions(order) {
+  const current = order.order_status;
+  const step = FLOW.indexOf(current);
+  if (step === -1) return [current];
+  const mayAdvance = order.payment_status === 'completed' || order.payment_method === 'cod';
+  return [
+    current,
+    ...(mayAdvance ? FLOW.slice(step + 1) : []),
+    ...(step <= FLOW.indexOf('packed') ? ['cancelled'] : []),
+  ];
+}
 
 export default function SellerDashboard() {
   const queryClient = useQueryClient();
@@ -13,36 +29,34 @@ export default function SellerDashboard() {
   const [editForm, setEditForm] = useState({ price: '', stock: '' });
   const [activeTab, setActiveTab] = useState('products');
 
-  const { data: stats = { total_revenue: '0', products_sold: 0, active_products: 0, pending_orders: 0 }, refetch: refetchStats } = useQuery({
+  const { data: stats = { total_revenue: '0', products_sold: 0, active_products: 0, pending_orders: 0 } } = useQuery({
     queryKey: ['sellerStats'],
     queryFn: () => api.get('/sellers/dashboard/').then(res => res.data),
-    refetchInterval: 5000 // Live updates every 5 seconds
+    refetchInterval: 30000
   });
 
-  const { data: products = [], isLoading: loadingProducts, refetch: refetchProducts } = useQuery({
+  const { data: products = [], isLoading: loadingProducts } = useQuery({
     queryKey: ['sellerProducts'],
     queryFn: () => api.get('/sellers/dashboard/products/').then(res => res.data),
     enabled: activeTab === 'products',
   });
 
-  const { data: orders = [], isLoading: loadingOrders, refetch: refetchOrders } = useQuery({
+  const { data: orders = [], isLoading: loadingOrders } = useQuery({
     queryKey: ['sellerOrders'],
     queryFn: () => api.get('/orders/seller/orders/').then(res => res.data),
     enabled: activeTab === 'orders',
-    refetchInterval: 5000 // Live updates for orders too
+    refetchInterval: 30000
   });
 
   const loading = activeTab === 'products' ? loadingProducts : loadingOrders;
-
-  // Old fetch logic removed as react-query handles this now
 
   const handleArchive = async (slug) => {
     if (window.confirm('Are you sure you want to archive this product?')) {
       try {
         await api.post(`/products/${slug}/archive/`);
-        queryClient.invalidateQueries(['sellerProducts']);
+        queryClient.invalidateQueries({ queryKey: ['sellerProducts'] });
       } catch (err) {
-        alert('Failed to archive product');
+        alert(getErrorMessage(err, 'Failed to archive product'));
       }
     }
   };
@@ -50,10 +64,11 @@ export default function SellerDashboard() {
   const handleDelete = async (slug) => {
     if (window.confirm('WARNING: This will permanently delete this product and all associated data. Are you absolutely sure?')) {
       try {
-        await api.delete(`/products/${slug}/delete/`);
-        queryClient.invalidateQueries(['sellerProducts']);
+        const res = await api.delete(`/products/${slug}/delete/`);
+        if (res.data?.message) alert(res.data.message); // products with past orders are archived
+        queryClient.invalidateQueries({ queryKey: ['sellerProducts'] });
       } catch (err) {
-        alert('Failed to delete product permanently');
+        alert(getErrorMessage(err, 'Failed to delete product permanently'));
       }
     }
   };
@@ -70,19 +85,19 @@ export default function SellerDashboard() {
         await api.patch(`/inventory/${product.variant_id}/`, { quantity_available: editForm.stock });
       }
       setEditingId(null);
-      queryClient.invalidateQueries(['sellerProducts']);
+      queryClient.invalidateQueries({ queryKey: ['sellerProducts'] });
     } catch (err) {
-      alert('Failed to update product');
+      alert(getErrorMessage(err, 'Failed to update product'));
     }
   };
 
   const handleStatusUpdate = async (orderNumber, status) => {
     try {
       await api.patch(`/orders/seller/orders/${orderNumber}/status/`, { status });
-      queryClient.invalidateQueries(['sellerOrders']);
-      queryClient.invalidateQueries(['sellerStats']);
+      queryClient.invalidateQueries({ queryKey: ['sellerOrders'] });
+      queryClient.invalidateQueries({ queryKey: ['sellerStats'] });
     } catch (err) {
-      alert(err.response?.data?.error || 'Failed to update order status');
+      alert(getErrorMessage(err, 'Failed to update order status'));
     }
   };
 
@@ -225,7 +240,7 @@ export default function SellerDashboard() {
                     <div className="flex items-center gap-2 border border-white/20 px-3 py-1.5 rounded bg-black/50 text-white mr-2">
                       <span className="uppercase tracking-widest text-[10px] text-gray-400">Payment:</span>
                       <span className={`uppercase tracking-widest text-[10px] font-bold ${order.payment_status === 'completed' ? 'text-green-400' : order.payment_status === 'failed' ? 'text-red-400' : 'text-yellow-400'}`}>
-                        {order.payment_status === 'completed' ? 'PAID' : order.payment_status}
+                        {order.payment_status === 'completed' ? 'PAID' : order.payment_method === 'cod' ? 'CASH ON DELIVERY' : order.payment_status}
                       </span>
                     </div>
                     <div className="text-right">
@@ -233,15 +248,11 @@ export default function SellerDashboard() {
                       <select 
                         value={order.order_status} 
                         onChange={(e) => handleStatusUpdate(order.order_number, e.target.value)}
-                        className="bg-black border border-white/20 text-white text-xs px-3 py-1.5 rounded outline-none cursor-pointer"
+                        className="bg-black border border-white/20 text-white text-xs px-3 py-1.5 rounded outline-none cursor-pointer capitalize"
                       >
-                        <option value="pending">Pending</option>
-                        <option value="payment_confirmed">Payment Confirmed</option>
-                        <option value="packed">Packed</option>
-                        <option value="shipped">Shipped</option>
-                        <option value="out_for_delivery">Out For Delivery</option>
-                        <option value="delivered">Delivered</option>
-                        <option value="cancelled">Cancelled</option>
+                        {statusOptions(order).map((status) => (
+                          <option key={status} value={status}>{status.replace(/_/g, ' ')}</option>
+                        ))}
                       </select>
                     </div>
                   </div>

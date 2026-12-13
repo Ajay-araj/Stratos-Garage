@@ -1,4 +1,5 @@
 import logging
+import secrets
 from datetime import timedelta
 
 from rest_framework.views import APIView
@@ -11,6 +12,7 @@ from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.views import TokenObtainPairView
 from django.contrib.auth import get_user_model
 from django.conf import settings
+from django.db.models import F
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 
@@ -26,11 +28,37 @@ from .email_utils import (
     dispatch_login_notification,
     dispatch_password_reset_email,
 )
-import random
-import string
 
 User = get_user_model()
 logger = logging.getLogger(__name__)
+
+
+OTP_COOLDOWN_SECONDS = 60
+
+
+def _new_otp_code() -> str:
+    return f'{secrets.randbelow(1_000_000):06d}'
+
+
+def _otp_cooling_down(user) -> bool:
+    last = EmailOTP.objects.filter(user=user).order_by('-created_at').first()
+    return bool(last) and (timezone.now() - last.created_at).total_seconds() < OTP_COOLDOWN_SECONDS
+
+
+def _signup_finished(user) -> bool:
+    return user.is_email_verified and user.has_usable_password()
+
+
+def _set_password(user, password):
+    """
+    The token was emailed (or follows an OTP), so it proves the address is theirs.
+    That finishes a sign-up, but must not re-activate an account an admin switched off.
+    """
+    if not user.has_usable_password():
+        user.is_active = True
+        user.is_email_verified = True
+    user.set_password(password)
+    user.save()
 
 
 def _parse_device(ua: str) -> str:
@@ -113,6 +141,7 @@ class ThrottledTokenObtainPairView(TokenObtainPairView):
 
 class RegisterView(APIView):
     permission_classes = [AllowAny]
+    throttle_classes = [LoginRateThrottle]
 
     def post(self, request):
         serializer = RegisterSerializer(data=request.data)
@@ -123,16 +152,21 @@ class RegisterView(APIView):
         email = data['email'].lower().strip()
 
         # ── CASE 1: Fully verified + active user → block ──────────────────────
-        existing = User.objects.filter(email=email).first()
-        if existing and existing.is_email_verified:
+        existing = User.objects.filter(email__iexact=email).first()
+        if existing and _signup_finished(existing):
             return Response(
                 {'email': 'An account with this email already exists. Please log in.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
         # ── CASE 2: Unverified user exists → reuse, resend OTP ───────────────
-        if existing and not existing.is_email_verified:
+        if existing:
             user = existing
+            if _otp_cooling_down(user):
+                return Response(
+                    {'error': 'We just sent you a code. Please wait a minute before requesting another.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
             # Update profile fields in case user wants to correct them
             user.first_name = data['first_name']
             user.last_name = data['last_name']
@@ -166,7 +200,7 @@ class RegisterView(APIView):
 
         # ── Generate fresh OTP (invalidate all previous ones) ─────────────────
         EmailOTP.objects.filter(user=user, is_used=False).update(is_used=True)
-        otp_code = ''.join(random.choices(string.digits, k=6))
+        otp_code = _new_otp_code()
         EmailOTP.objects.create(user=user, code=otp_code)
         logger.info(f"[otp] OTP generated for {email}")
 
@@ -204,10 +238,12 @@ class ProfileView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        return Response(UserSerializer(request.user).data)
+        return Response(UserSerializer(request.user, context={'request': request}).data)
 
     def patch(self, request):
-        serializer = UserSerializer(request.user, data=request.data, partial=True)
+        serializer = UserSerializer(
+            request.user, data=request.data, partial=True, context={'request': request},
+        )
         if serializer.is_valid():
             serializer.save()
             return Response(serializer.data)
@@ -240,7 +276,7 @@ class ForgotPasswordView(APIView):
 
         email = serializer.validated_data['email']
         try:
-            user = User.objects.get(email=email)
+            user = User.objects.get(email__iexact=email)
             # Invalidate all existing unused tokens
             PasswordResetToken.objects.filter(user=user, is_used=False).delete()
             token_obj = PasswordResetToken(user=user)
@@ -248,7 +284,7 @@ class ForgotPasswordView(APIView):
             token_obj.save()
 
             reset_url = f"{settings.FRONTEND_URL}/reset-password?token={token_obj.token}"
-            dispatch_password_reset_email(email, user.first_name or user.username, reset_url)
+            dispatch_password_reset_email(user.email, user.first_name or user.username, reset_url)
             logger.info(f"Password reset email dispatched for {email}")
         except User.DoesNotExist:
             pass  # Never reveal whether the email exists
@@ -277,8 +313,7 @@ class ResetPasswordView(APIView):
             return Response({'error': 'Token has expired or already been used.'}, status=status.HTTP_400_BAD_REQUEST)
 
         user = reset_token.user
-        user.set_password(serializer.validated_data['new_password'])
-        user.save()
+        _set_password(user, serializer.validated_data['new_password'])
         reset_token.is_used = True
         reset_token.save(update_fields=['is_used'])
 
@@ -335,7 +370,7 @@ class VerifyOTPView(APIView):
         code = serializer.validated_data['code']
         
         try:
-            user = User.objects.get(email=email)
+            user = User.objects.get(email__iexact=email)
         except User.DoesNotExist:
             return Response({'error': 'Invalid request.'}, status=status.HTTP_400_BAD_REQUEST)
             
@@ -347,16 +382,17 @@ class VerifyOTPView(APIView):
         if not otp.is_valid:
             return Response({'error': 'OTP expired or maximum attempts reached.'}, status=status.HTTP_400_BAD_REQUEST)
             
-        if otp.code != code:
-            otp.attempts += 1
-            otp.save(update_fields=['attempts'])
+        if not secrets.compare_digest(otp.code.encode(), code.encode()):
+            EmailOTP.objects.filter(pk=otp.pk).update(attempts=F('attempts') + 1)
             return Response({'error': 'Invalid OTP code.'}, status=status.HTTP_400_BAD_REQUEST)
             
         # Success
         otp.is_used = True
         otp.save(update_fields=['is_used'])
+        if not user.is_email_verified and not user.is_active:
+            user.set_unusable_password()  # the next step sets it and activates the account
         user.is_email_verified = True
-        user.save(update_fields=['is_email_verified'])
+        user.save(update_fields=['is_email_verified', 'password'])
         
         # Generate token for password creation
         PasswordResetToken.objects.filter(user=user, is_used=False).delete()
@@ -383,17 +419,16 @@ class ResendOTPView(APIView):
             
         email = serializer.validated_data['email']
         try:
-            user = User.objects.get(email=email)
-            if user.is_email_verified:
+            user = User.objects.get(email__iexact=email)
+            if _signup_finished(user):
                 return Response({'error': 'Email already verified.'}, status=status.HTTP_400_BAD_REQUEST)
                 
             # Check cooldown (1 minute)
-            last_otp = EmailOTP.objects.filter(user=user).order_by('-created_at').first()
-            if last_otp and (timezone.now() - last_otp.created_at).total_seconds() < 60:
+            if _otp_cooling_down(user):
                 return Response({'error': 'Please wait before requesting a new OTP.'}, status=status.HTTP_400_BAD_REQUEST)
                 
-            # Generate new OTP
-            otp_code = ''.join(random.choices(string.digits, k=6))
+            EmailOTP.objects.filter(user=user, is_used=False).update(is_used=True)
+            otp_code = _new_otp_code()
             EmailOTP.objects.create(user=user, code=otp_code)
             # Non-blocking dispatch
             dispatch_otp_email(user.email, otp_code)
@@ -422,9 +457,7 @@ class CreatePasswordView(APIView):
             return Response({'error': 'Token has expired or already been used.'}, status=status.HTTP_400_BAD_REQUEST)
 
         user = reset_token.user
-        user.set_password(serializer.validated_data['password'])
-        user.is_active = True
-        user.save()
+        _set_password(user, serializer.validated_data['password'])
         
         reset_token.is_used = True
         reset_token.save(update_fields=['is_used'])

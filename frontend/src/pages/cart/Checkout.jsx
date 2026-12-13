@@ -1,10 +1,13 @@
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import api from '../../services/api';
 import useCartStore from '../../store/useCartStore';
 import GlassCard from '../../components/ui/GlassCard';
 import Button from '../../components/ui/Button';
+import { getPaymentConfig, payWithRazorpay } from '../../services/payments';
+import { getErrorMessage } from '../../utils/errors';
+import useAuthStore from '../../store/useAuthStore';
 import PaymentModal from '../../components/payment/PaymentModal';
 import { formatINR } from '../../utils/currency';
 import { CreditCard, Truck, Wallet, FileText, Calendar } from 'lucide-react';
@@ -13,6 +16,7 @@ export default function Checkout() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const clearCart = useCartStore((state) => state.clearCount);
+  const user = useAuthStore((state) => state.user);
 
   const [checkoutData, setCheckoutData] = useState({
     shipping_name: '',
@@ -26,10 +30,10 @@ export default function Checkout() {
     country: 'India',
   });
 
-  const [paymentMethod, setPaymentMethod] = useState('razorpay');
-  const [showPaymentModal, setShowPaymentModal] = useState(false);
-  const [pendingShipping, setPendingShipping] = useState(null);
-  const [demoOrderId] = useState(() => `SG-${Date.now().toString(36).toUpperCase()}`);
+  const [chosenMethod, setPaymentMethod] = useState('razorpay');
+  const [demoOrder, setDemoOrder] = useState(null);
+  const [processing, setProcessing] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
   const [pinLoading, setPinLoading] = useState(false);
   const [pinSuccess, setPinSuccess] = useState(false);
   const [pinError, setPinError] = useState('');
@@ -58,11 +62,10 @@ export default function Checkout() {
         }));
         setPinSuccess(true);
       } else {
-        console.warn('Invalid PIN code:', pincode);
-        setPinSuccess(false);
+        setPinError('PIN code not found. Please check it or fill in the address yourself.');
       }
     } catch (error) {
-      console.error('Pincode fetch failed:', error);
+      console.warn('PIN lookup unavailable:', error); // the fields can still be typed by hand
     } finally {
       setPinLoading(false);
     }
@@ -74,38 +77,46 @@ export default function Checkout() {
     queryFn: () => api.get('orders/cart/').then((res) => res.data),
   });
 
-  // ── Place-order mutation ───────────────────────────────────────────────────
-  const placeOrderMutation = useMutation({
-    mutationFn: (data) => api.post('orders/place/', data),
-    onError: () => {
-      setShowPaymentModal(false);
-      alert('Unable to place order. Please try again.');
-    },
+  const { data: config, isLoading: configLoading } = useQuery({
+    queryKey: ['paymentConfig'],
+    queryFn: getPaymentConfig,
   });
+  const onlineAvailable = Boolean(config?.razorpay_enabled || config?.demo_payments);
+  const paymentMethod = onlineAvailable ? chosenMethod : 'cod';
 
-  // ── QR payment flow ───────────────────────────────────────────────────────
-  const handlePaymentConfirmed = async () => {
-    if (!pendingShipping) return;
-    try {
-      const res = await placeOrderMutation.mutateAsync(pendingShipping);
-      const orderNumber = res.data?.order?.order_number;
+  // Start from the saved address, without overwriting anything already typed.
+  useEffect(() => {
+    api.get('users/addresses/').then(({ data }) => {
+      const saved = data.find((a) => a.is_default) || data[0];
+      if (!saved) return;
+      setCheckoutData((prev) => (prev.shipping_name || prev.postal_code ? prev : {
+        ...prev,
+        shipping_name: saved.full_name,
+        shipping_phone: saved.phone,
+        shipping_address_line1: saved.address_line1,
+        shipping_address_line2: saved.address_line2,
+        city: saved.city,
+        state: saved.state,
+        postal_code: saved.pincode,
+        country: saved.country,
+      }));
+    }).catch(() => {});
+  }, []);
 
-      if (orderNumber) {
-        try {
-          await api.post(`orders/${orderNumber}/mark-paid/`);
-        } catch (payErr) {
-          console.error('mark-paid failed:', payErr?.response?.data || payErr);
-          try { await api.post(`orders/${orderNumber}/mark-paid/`); } catch (_) {}
-        }
-      }
+  const finish = (order) => {
+    queryClient.invalidateQueries({ queryKey: ['orders'] });
+    queryClient.removeQueries({ queryKey: ['cart'] });
+    navigate('/orders/success', {
+      replace: true,
+      state: { orderId: order.order_number, paymentMethod: order.payment_method },
+    });
+  };
 
-      queryClient.invalidateQueries(['cart']);
-      queryClient.invalidateQueries(['orders']);
-      clearCart();
-      navigate('/orders/success', { state: { orderId: orderNumber || demoOrderId } });
-    } catch (err) {
-      console.error('Order placement failed:', err?.response?.data || err);
-    }
+  // The order exists but is unpaid: the orders page has a "Pay now" button for it.
+  const goToUnpaidOrder = (message) => {
+    queryClient.invalidateQueries({ queryKey: ['orders'] });
+    queryClient.removeQueries({ queryKey: ['cart'] });
+    navigate('/orders', { replace: true, state: { message } });
   };
 
   // ── Input handler (functional update to avoid stale closure) ──────────────
@@ -127,39 +138,66 @@ export default function Checkout() {
   }, [fetchLocationByPincode]);
 
   // ── Form submit ───────────────────────────────────────────────────────────
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
 
     const payload = {
       shipping_name: checkoutData.shipping_name,
       shipping_phone: checkoutData.shipping_phone,
       shipping_address_line1: checkoutData.shipping_address_line1,
-      shipping_address_line2: checkoutData.shipping_address_line2,
+      shipping_address_line2: [checkoutData.shipping_address_line2, checkoutData.district]
+        .filter(Boolean).join(', '),
       shipping_city: checkoutData.city,
       shipping_state: checkoutData.state,
       shipping_pincode: checkoutData.postal_code,
       shipping_country: checkoutData.country,
     };
 
-    if (paymentMethod === 'razorpay') {
-      setPendingShipping(payload);
-      setShowPaymentModal(true);
-    } else {
-      // COD flow
-      placeOrderMutation.mutate(payload, {
-        onSuccess: (res) => {
-          queryClient.invalidateQueries(['cart']);
-          queryClient.invalidateQueries(['orders']);
-          clearCart();
-          alert('Order Placed Successfully');
-          navigate('/orders');
-        },
-      });
+    setErrorMsg('');
+    setProcessing(true);
+    let order;
+    try {
+      const res = await api.post('orders/place/', { ...payload, payment_method: paymentMethod });
+      order = res.data.order;
+      clearCart();
+    } catch (err) {
+      setErrorMsg(getErrorMessage(err, 'Unable to place the order. Please try again.'));
+      setProcessing(false);
+      return;
+    }
+
+    if (paymentMethod === 'cod') {
+      finish(order);
+      return;
+    }
+    if (!config.razorpay_enabled) {
+      setDemoOrder(order);
+      return;
+    }
+    try {
+      const paid = await payWithRazorpay(order, user);
+      if (paid) finish(order);
+      else goToUnpaidOrder('Your order is saved. Press "Pay now" to complete the payment.');
+    } catch (err) {
+      goToUnpaidOrder(`${getErrorMessage(err, err.message)} If you were charged, the order updates by itself within a few minutes.`);
     }
   };
 
   // ── Guards ────────────────────────────────────────────────────────────────
-  if (isLoading) {
+  if (demoOrder) {
+    return (
+      <PaymentModal
+        amount={demoOrder.total_price}
+        orderNumber={demoOrder.order_number}
+        onConfirm={async () => {
+          await api.post(`orders/${demoOrder.order_number}/mark-paid/`);
+          finish(demoOrder);
+        }}
+        onClose={() => goToUnpaidOrder('Your order is saved. Press "Pay now" to complete the payment.')}
+      />
+    );
+  }
+  if (isLoading || configLoading) {
     return <div className="p-8 text-center text-white pt-24">Loading checkout...</div>;
   }
   if (!cart || cart.items.length === 0) {
@@ -180,16 +218,6 @@ export default function Checkout() {
   return (
     <div className="p-8 max-w-6xl mx-auto pt-24 min-h-screen">
       <h1 className="text-4xl font-display font-bold text-white mb-10 tracking-widest uppercase">Checkout</h1>
-
-      {showPaymentModal && (
-        <PaymentModal
-          amount={cart.total}
-          orderId={demoOrderId}
-          onConfirm={handlePaymentConfirmed}
-          onClose={() => setShowPaymentModal(false)}
-          isPlacing={placeOrderMutation.isPending}
-        />
-      )}
 
       <form onSubmit={handleSubmit} className="grid grid-cols-1 lg:grid-cols-3 gap-8">
 
@@ -295,7 +323,6 @@ export default function Checkout() {
               <div className="space-y-2">
                 <label className="text-xs uppercase tracking-widest text-gray-400">District</label>
                 <input
-                  required
                   name="district"
                   value={checkoutData.district}
                   onChange={handleInputChange}
@@ -341,21 +368,21 @@ export default function Checkout() {
               <Wallet className="text-gray-400" /> Payment Method
             </h2>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <label className={`cursor-pointer p-4 border rounded flex items-center gap-3 transition-colors ${
+              {onlineAvailable && <label className={`cursor-pointer p-4 border rounded flex items-center gap-3 transition-colors ${
                 paymentMethod === 'razorpay' ? 'border-white bg-white/10' : 'border-white/10 hover:border-white/30 bg-black/50'
               }`}>
-                <input type="radio" name="paymentMethod" value="razorpay" checked={paymentMethod === 'razorpay'} onChange={() => setPaymentMethod('razorpay')} className="hidden" />
+                <input type="radio" name="paymentMethod" value="razorpay" checked={paymentMethod === 'razorpay'} onChange={() => setPaymentMethod('razorpay')} className="sr-only" />
                 <CreditCard className={paymentMethod === 'razorpay' ? 'text-white' : 'text-gray-500'} />
                 <div className="flex-1">
                   <div className={`font-bold ${paymentMethod === 'razorpay' ? 'text-white' : 'text-gray-400'}`}>Razorpay</div>
-                  <div className="text-xs text-gray-500">Cards, UPI, NetBanking</div>
+                  <div className="text-xs text-gray-500">{config.razorpay_enabled ? 'Cards, UPI, NetBanking' : 'Demo mode, no real money'}</div>
                 </div>
-              </label>
+              </label>}
 
               <label className={`cursor-pointer p-4 border rounded flex items-center gap-3 transition-colors ${
                 paymentMethod === 'cod' ? 'border-white bg-white/10' : 'border-white/10 hover:border-white/30 bg-black/50'
               }`}>
-                <input type="radio" name="paymentMethod" value="cod" checked={paymentMethod === 'cod'} onChange={() => setPaymentMethod('cod')} className="hidden" />
+                <input type="radio" name="paymentMethod" value="cod" checked={paymentMethod === 'cod'} onChange={() => setPaymentMethod('cod')} className="sr-only" />
                 <Wallet className={paymentMethod === 'cod' ? 'text-white' : 'text-gray-500'} />
                 <div className="flex-1">
                   <div className={`font-bold ${paymentMethod === 'cod' ? 'text-white' : 'text-gray-400'}`}>Cash on Delivery</div>
@@ -378,7 +405,7 @@ export default function Checkout() {
                 <div key={item.id} className="flex gap-4 items-center">
                   <div className="w-12 h-12 bg-gray-900 rounded overflow-hidden flex-shrink-0">
                     <img
-                      src={item.thumbnail_url || 'https://via.placeholder.com/100'}
+                      src={item.thumbnail_url || '/placeholder.svg'}
                       alt={item.product_name}
                       className="w-full h-full object-cover"
                     />
@@ -424,13 +451,14 @@ export default function Checkout() {
               </div>
             </div>
 
+            {errorMsg && <p className="text-red-400 text-sm mb-4" role="alert">{errorMsg}</p>}
             <Button
               type="submit"
               variant="primary"
               className="w-full py-4 text-sm disabled:opacity-50"
-              disabled={placeOrderMutation.isPending}
+              disabled={processing}
             >
-              {placeOrderMutation.isPending
+              {processing
                 ? 'PROCESSING...'
                 : paymentMethod === 'cod'
                   ? 'PLACE ORDER'

@@ -6,17 +6,16 @@ import useAuthStore from '../../store/useAuthStore';
 import GlassCard from '../../components/ui/GlassCard';
 import Button from '../../components/ui/Button';
 import api from '../../services/api';
+import { getErrorMessage } from '../../utils/errors';
 import { formatINR } from '../../utils/currency';
 
 export default function Profile() {
   const user = useAuthStore(state => state.user);
-  const setUser = useAuthStore(state => state.setUser);
   
   const [products, setProducts] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
-  const [addresses, setAddresses] = useState([]);
   const [addressForm, setAddressForm] = useState({
     id: null,
     full_name: user?.first_name ? `${user.first_name} ${user.last_name}` : '',
@@ -34,7 +33,6 @@ export default function Profile() {
     const fetchAddresses = async () => {
       try {
         const response = await api.get('/users/addresses/');
-        setAddresses(response.data);
         if (response.data.length > 0) {
           const defaultAddr = response.data.find(a => a.is_default) || response.data[0];
           setAddressForm({
@@ -49,7 +47,7 @@ export default function Profile() {
             country: defaultAddr.country,
           });
         }
-      } catch (err) {
+      } catch {
         console.error('Failed to load addresses');
       }
     };
@@ -60,7 +58,7 @@ export default function Profile() {
         try {
           const response = await api.get('/sellers/dashboard/products/');
           setProducts(response.data);
-        } catch (err) {
+        } catch {
           setError('Failed to load recent products.');
         } finally {
           setLoading(false);
@@ -84,7 +82,7 @@ export default function Profile() {
       }
       alert('Address saved successfully');
     } catch (err) {
-      alert('Failed to save address');
+      alert(getErrorMessage(err, 'Failed to save address'));
     } finally {
       setSavingAddress(false);
     }
@@ -121,7 +119,7 @@ export default function Profile() {
               </div>
               <div>
                 <label className="text-[10px] text-gray-400 uppercase tracking-widest mb-1 block">Phone Number</label>
-                <input required type="text" value={addressForm.phone} onChange={e => setAddressForm({...addressForm, phone: e.target.value})} className="w-full bg-black border border-white/20 text-white px-3 py-2 rounded text-sm outline-none" placeholder="+1 234 567 8900" />
+                <input required type="text" value={addressForm.phone} onChange={e => setAddressForm({...addressForm, phone: e.target.value})} className="w-full bg-black border border-white/20 text-white px-3 py-2 rounded text-sm outline-none" placeholder="98765 43210" />
               </div>
               <div>
                 <label className="text-[10px] text-gray-400 uppercase tracking-widest mb-1 block">Address Line 1</label>
@@ -184,7 +182,7 @@ export default function Profile() {
               </GlassCard>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {products.map((product, idx) => (
+                {products.slice(0, 6).map((product, idx) => (
                   <motion.div 
                     initial={{ opacity: 0, y: 10 }}
                     animate={{ opacity: 1, y: 0 }}

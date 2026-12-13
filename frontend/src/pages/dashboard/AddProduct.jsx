@@ -1,11 +1,10 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Upload, Plus, X } from 'lucide-react';
+import { Upload, Plus } from 'lucide-react';
 import api from '../../services/api';
-import useAuthStore from '../../store/useAuthStore';
+import { getErrorMessage } from '../../utils/errors';
 
 export default function AddProduct() {
-  const { user } = useAuthStore();
   const navigate = useNavigate();
   const [categories, setCategories] = useState([]);
   
@@ -22,14 +21,10 @@ export default function AddProduct() {
   const [images, setImages] = useState([]);
   const [previewUrls, setPreviewUrls] = useState([]);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState(null);  // null | array of {field, msg}
+  const [error, setError] = useState(null);
   const [success, setSuccess] = useState('');
 
   useEffect(() => {
-    if (!user) {
-      navigate('/login');
-      return;
-    }
     const fetchCategories = async () => {
       try {
         const res = await api.get('/products/categories/flat/');
@@ -39,10 +34,10 @@ export default function AddProduct() {
       }
     };
     fetchCategories();
-  }, [user, navigate]);
+  }, []);
 
   const handleImageChange = (e) => {
-    const files = Array.from(e.target.files);
+    const files = Array.from(e.target.files).slice(0, 3);
     setImages(files);
     
     // Generate previews
@@ -79,30 +74,10 @@ export default function AddProduct() {
       });
 
       setSuccess('Product uploaded successfully!');
-      setTimeout(() => navigate('/products'), 2000);
+      setTimeout(() => navigate('/seller'), 1500);
 
     } catch (err) {
-      console.error(err);
-      if (err.response?.data?.errors) {
-         setError([{ field: 'Error', msg: JSON.stringify(err.response.data.errors) }]);
-      } else {
-        const data = err.response?.data;
-        if (!data) {
-          setError([{ field: 'Error', msg: 'Network error — check if the backend is running.' }]);
-        } else if (typeof data === 'string') {
-          setError([{ field: 'Error', msg: data }]);
-        } else if (data.detail) {
-          setError([{ field: 'Permission', msg: data.detail }]);
-        } else if (typeof data === 'object') {
-          const errs = Object.entries(data).map(([k, v]) => ({
-            field: k.replace(/_/g, ' ').toUpperCase(),
-            msg: Array.isArray(v) ? v.join(', ') : String(v),
-          }));
-          setError(errs);
-        } else {
-          setError([{ field: 'Error', msg: 'Upload failed. Please try again.' }]);
-        }
-      }
+      setError(getErrorMessage(err, 'Upload failed. Please try again.'));
     } finally {
       setLoading(false);
     }
@@ -115,16 +90,7 @@ export default function AddProduct() {
       
       {error && (
         <div className="bg-red-900/50 border border-red-500/50 text-red-200 p-4 rounded-lg mb-6 space-y-1">
-          {Array.isArray(error) ? (
-            error.map((e, i) => (
-              <div key={i} className="flex gap-2 text-sm">
-                <span className="text-red-400 font-bold uppercase tracking-widest text-[10px] pt-0.5 whitespace-nowrap">{e.field}:</span>
-                <span>{e.msg}</span>
-              </div>
-            ))
-          ) : (
-            <p className="text-sm">{error}</p>
-          )}
+          <p className="text-sm">{error}</p>
         </div>
       )}
       {success && <div className="bg-green-900/50 border border-green-500/50 text-green-200 p-4 rounded-lg mb-6">{success}</div>}
@@ -175,10 +141,10 @@ export default function AddProduct() {
             <label className="flex flex-col items-center justify-center w-full h-32 border-2 border-white/10 border-dashed rounded-xl cursor-pointer hover:bg-white/5 transition-all">
               <div className="flex flex-col items-center justify-center pt-5 pb-6">
                 <Upload className="w-8 h-8 mb-3 text-gray-400" />
-                <p className="mb-2 text-sm text-gray-400"><span className="font-bold text-white">Click to upload</span> or drag and drop</p>
-                <p className="text-xs text-gray-500">PNG, JPG, WEBP (Max. 3 images)</p>
+                <p className="mb-2 text-sm text-gray-400"><span className="font-bold text-white">Click to upload</span></p>
+                <p className="text-xs text-gray-500">PNG, JPG, WEBP (max. 3 images, 5 MB each)</p>
               </div>
-              <input type="file" multiple accept="image/*" className="hidden" onChange={handleImageChange} />
+              <input type="file" multiple accept="image/jpeg,image/png,image/webp" className="hidden" onChange={handleImageChange} />
             </label>
           </div>
 

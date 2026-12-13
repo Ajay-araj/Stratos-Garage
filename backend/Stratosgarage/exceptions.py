@@ -26,8 +26,13 @@ def _flatten_errors(detail) -> str:
     if isinstance(detail, list):
         return _flatten_errors(detail[0]) if detail else "An error occurred."
     if isinstance(detail, dict):
+        if not detail:
+            return "An error occurred."
         first_key = next(iter(detail))
-        return f"{first_key}: {_flatten_errors(detail[first_key])}"
+        message = _flatten_errors(detail[first_key])
+        if first_key in ('detail', 'non_field_errors'):
+            return message
+        return f"{first_key.replace('_', ' ').capitalize()}: {message}"
     return str(detail)
 
 
@@ -58,7 +63,6 @@ def custom_exception_handler(exc, context):
             detail = detail['detail']
 
         error_summary = _flatten_errors(detail)
-        code = getattr(getattr(exc, 'detail', None), 'code', None) or 'error'
 
         response.data = {
             'success': False,

@@ -2,24 +2,11 @@ import React, { useState } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { useMutation } from '@tanstack/react-query';
 import api from '../../services/api';
+import { getErrorMessage } from '../../utils/errors';
 import Button from '../../components/ui/Button';
 import Input from '../../components/ui/Input';
 import GlassCard from '../../components/ui/GlassCard';
 import { motion } from 'framer-motion';
-
-// Extracts the first human-readable error string from any DRF error shape
-function parseError(data) {
-  if (!data) return 'Registration failed. Please try again.';
-  // Standardised envelope: { message, errors }
-  if (typeof data.message === 'string') return data.message;
-  // DRF field errors: { email: ["already exists"], first_name: [...] }
-  if (typeof data === 'object') {
-    const first = Object.values(data)[0];
-    if (Array.isArray(first)) return first[0];
-    if (typeof first === 'string') return first;
-  }
-  return 'Registration failed. Please try again.';
-}
 
 export default function Register() {
   const [formData, setFormData] = useState({
@@ -48,8 +35,7 @@ export default function Register() {
       });
     },
     onError: (error) => {
-      console.error('Register error:', error.response?.status, error.response?.data);
-      setErrorMsg(parseError(error.response?.data));
+      setErrorMsg(getErrorMessage(error, 'Registration failed. Please try again.'));
     },
   });
 
